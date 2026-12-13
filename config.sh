@@ -1,19 +1,20 @@
 # Settings shared by setup_env.sh and the sbatch scripts. Edit once.
 
-# Where big files go (Python env, model weights, activations).
-#   Regular UMIACS account: network scratch, 200GB.
-#   Class account: there is no nexus-scratch. Ask your TA for class-project storage
-#   (/fs/class-projects/<semester><year>/<course>/<you>) and put that path in WORK below.
-#   Your class home directory is only 30GB.
+# Where big files go (Python env, model weights, activations): the first of these that exists.
+#   Regular UMIACS account: /fs/nexus-scratch/$USER (network scratch, 200GB).
+#   Class account with project storage (your TA requests it, up to 100GB):
+#     /fs/class-projects/fall2026/cmsc848k/$USER
+#   Class account without it: your 30GB class home. A Qwen3-1.7B run needs about 15GB there
+#     (Python env ~6GB, model 3.4GB, activations ~4GB for data/geometry_notations.jsonl).
+# Set WORK yourself to override.
 if [ -z "${WORK:-}" ]; then
-  if [ -d "/fs/nexus-scratch/$USER" ]; then
-    WORK="/fs/nexus-scratch/$USER/geoprobe_work"
-  else
-    WORK="/fs/class-projects/fall2026/cmsc848k/nthoma14/geoprobe_work"
-  fi
+  for d in "/fs/nexus-scratch/$USER" "/fs/class-projects/fall2026/cmsc848k/$USER" "$HOME"; do
+    if [ -d "$d" ]; then WORK="$d/geoprobe_work"; break; fi
+  done
 fi
 export WORK
 export HF_HOME="$WORK/hf_cache"     # keep model downloads out of your home quota
+export PIP_CACHE_DIR="$WORK/pip_cache"  # same for pip's download cache
 ENV="$WORK/venv"
 
 # Which model to probe. Start small, then scale up:

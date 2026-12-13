@@ -12,6 +12,7 @@
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
 source config.sh
+[ -x "$ENV/bin/python" ] || bash setup_env.sh
 source "$ENV/bin/activate"
 nvidia-smi --query-gpu=name,memory.total --format=csv
 

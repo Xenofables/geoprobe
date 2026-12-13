@@ -1,6 +1,6 @@
 """
-Train linear probes on saved activations, one per (position, family, layer), and compare
-them against baselines that only see the numbers written in the prompt.
+Train linear probes on saved activations, one per (position, family, notation, layer), and
+compare them against baselines that only see the numbers written in the prompt.
 
 What gets trained: ridge regressions (and ridge classifiers for yes/no targets). The language
 model is never trained or changed. Each fit takes about a second on a CPU.
@@ -14,8 +14,18 @@ Baselines and controls (all in results.csv):
                   It should score about 0 R^2 / 0.5 AUROC; if not, the split is leaking.
   layer 0         the embedding layer, plotted as the first point of each curve.
 
-Train/test split is by the numbers in the problem, so paraphrases of the same problem
-never land on both sides.
+Notations (make_dataset.py --notations): one problem worded with Cartesian points, complex
+numbers in the complex plane, or bare complex algebra. Each notation gets its own probes
+(probe=hidden). Every probe is also tested, unchanged, on the held-out problems of each other
+notation of its family:
+  transfer      each notation's activations first centered on that notation's own training-split
+                mean (uses no labels; removes a constant "which notation is this" offset)
+  transfer_raw  no centering
+High transfer means the model holds the quantity in one notation-independent linear code.
+In results.csv, `notation` is what a row was tested on and `train_notation` what it was fit on.
+
+Train/test split is by the numbers in the problem and shared by every notation, so neither a
+paraphrase nor a rewording of a test problem is ever trained on.
 
 Usage:
   python train_probes.py --data data/geometry.jsonl --acts acts/qwen3-8b_prompt --out results/qwen3-8b_prompt
@@ -32,6 +42,7 @@ from sklearn.metrics import r2_score, roc_auc_score
 from sklearn.preprocessing import PolynomialFeatures
 
 from common import load_jsonl
+from make_dataset import NOTATIONS
 
 ALPHAS = np.logspace(-1, 6, 15)
 COMPARE_POSITIONS = ["prompt_end", "think_50", "pre_mention", "think_end"]
@@ -66,25 +77,25 @@ def build_targets(rows):
     return names, kinds, np.stack(cols, 1)
 
 
-def fit_eval(Xtr, Ytr, Xte, kinds):
-    """One multi-output ridge fit (separate alpha per target). Returns test predictions."""
-    mu, sd = Xtr.mean(0), Xtr.std(0) + 1e-6
-    Xtr, Xte = (Xtr - mu) / sd, (Xte - mu) / sd
-    Yt = Ytr.copy()
-    ymu, ysd = np.zeros(Yt.shape[1]), np.ones(Yt.shape[1])
-    for j, k in enumerate(kinds):
-        if k == "clf":
-            Yt[:, j] = 2 * Yt[:, j] - 1  # {0,1} -> {-1,+1}; sign of prediction = class
-        else:
-            ymu[j], ysd[j] = Yt[:, j].mean(), Yt[:, j].std() + 1e-12
-            Yt[:, j] = (Yt[:, j] - ymu[j]) / ysd[j]
-    model = RidgeCV(alphas=ALPHAS, alpha_per_target=True).fit(Xtr, Yt)
-    P = model.predict(Xte)
-    P = P.reshape(len(Xte), -1)
-    for j, k in enumerate(kinds):
-        if k == "reg":
-            P[:, j] = P[:, j] * ysd[j] + ymu[j]
-    return P
+class Probe:
+    """One multi-output ridge fit (separate alpha per target) on standardized inputs.
+    Regression targets are standardized for the fit and mapped back by predict(); yes/no
+    targets are fit as -1/+1, so the sign of a prediction is the class."""
+
+    def __init__(self, Xtr, Ytr, kinds):
+        self.mu, self.sd = Xtr.mean(0), Xtr.std(0) + 1e-6
+        self.reg = np.array([k == "reg" for k in kinds])
+        Y = np.array(Ytr, dtype=float)
+        self.ymu, self.ysd = np.zeros(Y.shape[1]), np.ones(Y.shape[1])
+        self.ymu[self.reg] = Y[:, self.reg].mean(0)
+        self.ysd[self.reg] = Y[:, self.reg].std(0) + 1e-12
+        Y[:, ~self.reg] = 2 * Y[:, ~self.reg] - 1  # {0,1} -> {-1,+1}
+        Y = (Y - self.ymu) / self.ysd
+        self.model = RidgeCV(alphas=ALPHAS, alpha_per_target=True).fit((Xtr - self.mu) / self.sd, Y)
+
+    def predict(self, X):
+        P = self.model.predict((X - self.mu) / self.sd).reshape(len(X), -1)
+        return P * self.ysd + self.ymu
 
 
 def score(y, p, kind):
@@ -96,6 +107,16 @@ def score(y, p, kind):
         out = dict(r2=float(r2_score(y, p)), spearman=float(spearmanr(y, p).statistic))
         out["main"] = out["r2"]
     return out
+
+
+def add_scores(results, base, probe, layer, Y, P, names, kinds, subset="all"):
+    """Append one results row per target; return {target: main score}."""
+    mains = {}
+    for j, (n, k) in enumerate(zip(names, kinds)):
+        s = score(Y[:, j], P[:, j], k)
+        results.append(dict(base, probe=probe, layer=layer, target=n, subset=subset, **s))
+        mains[n] = s["main"]
+    return mains
 
 
 def main():
@@ -132,54 +153,81 @@ def main():
             rows = [by_id[ids[i]] for i in ii]
             names, kinds, Y = build_targets(rows)
             nums = np.array([r["prompt_numbers"] for r in rows], dtype=float)
-            groups = [tuple(r["prompt_numbers"]) for r in rows]
-            tr, te = group_split(groups, args.test_frac, args.seed)
-            if any(k == "clf" and len(np.unique(Y[tr, j])) < 2 for j, k in enumerate(kinds)):
-                print(f"[skip] {pos}/{fam}: a yes/no target has one class in train")
-                continue
+            nots = np.array([r["notation"] for r in rows])
+            tr, te = group_split([tuple(r["prompt_numbers"]) for r in rows], args.test_frac, args.seed)
             ok = np.array(correct)[ii] if correct is not None else None
-            base = dict(position=pos, family=fam, n_train=int(tr.sum()), n_test=int(te.sum()))
+
+            cells = {}  # notation -> row mask, for notations with enough usable items
+            for n in NOTATIONS:
+                m = nots == n
+                if not m.any():
+                    continue
+                if m.sum() < args.min_items:
+                    print(f"[skip] {pos}/{fam}/{n}: {m.sum()} items")
+                elif any(k == "clf" and len(np.unique(Y[tr & m, j])) < 2 for j, k in enumerate(kinds)):
+                    print(f"[skip] {pos}/{fam}/{n}: a yes/no target has one class in train")
+                else:
+                    cells[n] = m
 
             # baselines that see only the stated numbers
-            for bname, F in [("numbers_linear", nums),
-                             ("numbers_poly2", PolynomialFeatures(2, include_bias=False).fit_transform(nums))]:
-                P = fit_eval(F[tr], Y[tr], F[te], kinds)
-                for j, (n, k) in enumerate(zip(names, kinds)):
-                    results.append(dict(base, probe=bname, layer=-1, target=n, subset="all",
-                                        **score(Y[te, j], P[:, j], k)))
+            poly2 = PolynomialFeatures(2, include_bias=False).fit_transform(nums)
+            base = {}
+            for n, m in cells.items():
+                base[n] = dict(position=pos, family=fam, notation=n, train_notation=n,
+                               n_train=int((tr & m).sum()), n_test=int((te & m).sum()))
+                for bname, F in [("numbers_linear", nums), ("numbers_poly2", poly2)]:
+                    P = Probe(F[tr & m], Y[tr & m], kinds).predict(F[te & m])
+                    add_scores(results, base[n], bname, -1, Y[te & m], P, names, kinds)
 
-            # hidden-state probes, layer by layer
-            best = {}
+            # hidden-state probes, layer by layer; each fit is tested on every notation
+            best = {}  # (train notation, test notation, target) -> (layer index, score)
             for li, layer in enumerate(layers):
                 X = np.asarray(A[ii, li, :], dtype=np.float32)
-                P = fit_eval(X[tr], Y[tr], X[te], kinds)
-                for j, (n, k) in enumerate(zip(names, kinds)):
-                    s = score(Y[te, j], P[:, j], k)
-                    results.append(dict(base, probe="hidden", layer=layer, target=n, subset="all", **s))
-                    if n not in best or s["main"] > best[n][1]:
-                        best[n] = (li, s["main"])
-                    if ok is not None:  # does the representation differ when the model is wrong?
-                        for sub, m in [("correct", ok[te]), ("incorrect", ~ok[te])]:
-                            if m.sum() >= 20 and (k == "reg" or len(np.unique(Y[te][m, j])) == 2):
-                                results.append(dict(base, probe="hidden", layer=layer, target=n,
-                                                    subset=sub, **score(Y[te][m, j], P[m, j], k)))
+                mean = {n: X[tr & m].mean(0) for n, m in cells.items()}
+                for a, ma in cells.items():
+                    probe = Probe(X[tr & ma], Y[tr & ma], kinds)
+                    for b, mb in cells.items():
+                        tb = te & mb
+                        if a == b:
+                            P = probe.predict(X[tb])
+                            mains = add_scores(results, base[a], "hidden", layer, Y[tb], P, names, kinds)
+                            if ok is not None:  # does the representation differ when the model is wrong?
+                                for sub, s in [("correct", ok[tb]), ("incorrect", ~ok[tb])]:
+                                    for j, (n, k) in enumerate(zip(names, kinds)):
+                                        if s.sum() >= 20 and (k == "reg" or len(np.unique(Y[tb][s, j])) == 2):
+                                            results.append(dict(base[a], probe="hidden", layer=layer, target=n,
+                                                                subset=sub, **score(Y[tb][s, j], P[s, j], k)))
+                        else:
+                            row = dict(base[b], train_notation=a, n_train=base[a]["n_train"])
+                            mains = add_scores(results, row, "transfer", layer, Y[tb],
+                                               probe.predict(X[tb] - mean[b] + mean[a]), names, kinds)
+                            add_scores(results, row, "transfer_raw", layer, Y[tb], probe.predict(X[tb]),
+                                       names, kinds)
+                        for n, v in mains.items():
+                            if (a, b, n) not in best or v > best[(a, b, n)][1]:
+                                best[(a, b, n)] = (li, v)
 
             # shuffled-label control at each target's best layer
             rng = np.random.default_rng(args.seed + 1)
-            perm = rng.permutation(int(tr.sum()))
-            for li in sorted({b[0] for b in best.values()}):
-                X = np.asarray(A[ii, li, :], dtype=np.float32)
-                P = fit_eval(X[tr], Y[tr][perm], X[te], kinds)
-                for j, (n, k) in enumerate(zip(names, kinds)):
-                    if best[n][0] == li:
-                        results.append(dict(base, probe="shuffled", layer=layers[li], target=n,
-                                            subset="all", **score(Y[te, j], P[:, j], k)))
-            summary = ", ".join(f"{n}={v[1]:.2f}@L{layers[v[0]]}" for n, v in best.items())
-            print(f"{pos:12s} {fam:14s} best: {summary}")
+            for a, ma in cells.items():
+                perm = rng.permutation(int((tr & ma).sum()))
+                own = {n: best[(a, a, n)] for n in names}
+                for li in sorted({v[0] for v in own.values()}):
+                    X = np.asarray(A[ii, li, :], dtype=np.float32)
+                    P = Probe(X[tr & ma], Y[tr & ma][perm], kinds).predict(X[te & ma])
+                    for j, (n, k) in enumerate(zip(names, kinds)):
+                        if own[n][0] == li:
+                            results.append(dict(base[a], probe="shuffled", layer=layers[li], target=n,
+                                                subset="all", **score(Y[te & ma, j], P[:, j], k)))
+                for b in cells:
+                    summary = ", ".join(f"{n}={best[(a, b, n)][1]:.2f}@L{layers[best[(a, b, n)][0]]}"
+                                        for n in names)
+                    what = a if a == b else f"{a}->{b}"
+                    print(f"{pos:12s} {fam:14s} {what:24s} best: {summary}")
 
     import csv
-    keys = ["position", "family", "target", "probe", "layer", "subset", "main",
-            "r2", "spearman", "accuracy", "auroc", "n_train", "n_test"]
+    keys = ["position", "family", "notation", "train_notation", "target", "probe", "layer", "subset",
+            "main", "r2", "spearman", "accuracy", "auroc", "n_train", "n_test"]
     with open(os.path.join(args.out, "results.csv"), "w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=keys, extrasaction="ignore")
         w.writeheader()
@@ -202,18 +250,26 @@ def plot(results, out):
         if r["subset"] == "all":
             R[(r["position"], r["family"])].append(r)
 
+    def own(rows, n):
+        """Rows fit and tested on notation n (hidden probes, baselines, shuffled control)."""
+        return [r for r in rows if r["notation"] == n and r["train_notation"] == n]
+
+    def curve(rows, probe, target):
+        return [r for r in rows if r["probe"] == probe and r["target"] == target]
+
     def panel(ax, rows, target, series):
+        """series: (color, linestyle, label, rows); baselines and control come from `rows`."""
         kind_auc = any(r.get("auroc") is not None and "r2" not in r for r in rows if r["target"] == target)
-        for color, label, pts in series:
+        for color, ls, label, pts in series:
             pts = sorted(pts, key=lambda r: r["layer"])
-            ax.plot([r["layer"] for r in pts], [r["main"] for r in pts], color=color, lw=2,
+            ax.plot([r["layer"] for r in pts], [r["main"] for r in pts], color=color, lw=2, ls=ls,
                     marker="o", ms=3, label=label)
         for probe, ls, lab in [("numbers_linear", "--", "baseline: stated numbers, linear"),
                                ("numbers_poly2", ":", "baseline: stated numbers, degree-2")]:
-            b = [r for r in rows if r["probe"] == probe and r["target"] == target]
+            b = curve(rows, probe, target)
             if b:
                 ax.axhline(b[0]["main"], color=INK2, ls=ls, lw=1, label=lab)
-        sh = [r for r in rows if r["probe"] == "shuffled" and r["target"] == target]
+        sh = curve(rows, "shuffled", target)
         if sh:
             ax.plot(sh[0]["layer"], sh[0]["main"], "x", color=INK, ms=6, ls="none",
                     label="control: shuffled labels")
@@ -223,52 +279,62 @@ def plot(results, out):
         ax.grid(axis="y", color=GRID, lw=0.8)
         ax.set_axisbelow(True)
 
-    for (pos, fam), rows in R.items():
-        targets = list(dict.fromkeys(r["target"] for r in rows))
+    def figure(targets, title, fname, draw, legend_top=0.95, bbox=None):
         ncol = min(3, len(targets))
         nrow = int(np.ceil(len(targets) / ncol))
         fig, axes = plt.subplots(nrow, ncol, figsize=(3.6 * ncol, 2.7 * nrow), squeeze=False)
         for ax, t in zip(axes.flat, targets):
-            hid = [r for r in rows if r["probe"] == "hidden" and r["target"] == t]
-            panel(ax, rows, t, [(SERIES[0], "hidden-state probe", hid)])
+            draw(ax, t)
             ax.set_xlabel("layer")
         for ax in axes.flat[len(targets):]:
             ax.axis("off")
-        fig.suptitle(f"{fam}: linear probe by layer at '{pos}'", fontsize=10, color=INK,
-                     x=0.01, ha="left")
+        fig.suptitle(title, fontsize=10, color=INK, x=0.01, ha="left")
+        kw = dict(bbox_to_anchor=bbox) if bbox else {}
         fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="upper right", ncol=4,
-                   fontsize=7, frameon=False)
-        fig.tight_layout(rect=(0, 0, 1, 0.95))
-        fig.savefig(os.path.join(out, f"probe_{pos}_{fam}.png"), dpi=150)
+                   fontsize=7, frameon=False, **kw)
+        fig.tight_layout(rect=(0, 0, 1, legend_top))
+        fig.savefig(os.path.join(out, fname), dpi=150)
         plt.close(fig)
+
+    for (pos, fam), rows in R.items():
+        nots = [n for n in NOTATIONS if own(rows, n)]
+        targets = list(dict.fromkeys(r["target"] for r in rows))
+        for n in nots:
+            cell = own(rows, n)
+            figure(targets, f"{fam} ({n}): linear probe by layer at '{pos}'", f"probe_{pos}_{fam}_{n}.png",
+                   lambda ax, t: panel(ax, cell, t, [(SERIES[0], "-", "hidden-state probe",
+                                                      curve(cell, "hidden", t))]))
+        if len(nots) >= 2:  # one panel per target: every notation, plus transfer from the first
+            ref = nots[0]
+
+            def draw(ax, t):
+                series = [(SERIES[i], "-", f"probe on {n}", curve(own(rows, n), "hidden", t))
+                          for i, n in enumerate(nots)]
+                series += [(SERIES[i], "--", f"{ref} probe tested on {n}",
+                            [r for r in curve(rows, "transfer", t)
+                             if r["train_notation"] == ref and r["notation"] == n])
+                           for i, n in enumerate(nots) if n != ref]
+                panel(ax, own(rows, ref), t, series)
+
+            figure(targets, f"{fam}: same problems in different notations, at '{pos}'",
+                   f"notations_{pos}_{fam}.png", draw, legend_top=0.88, bbox=(1, 0.97))
 
     # trace mode: compare a few positions in the reasoning trace, one line each
     have = sorted({p for p, _ in R})
     cmp_pos = [p for p in COMPARE_POSITIONS if p in have]
     if len(cmp_pos) >= 2:
         for fam in sorted({f for _, f in R}):
-            rows_all = [r for p in cmp_pos for r in R.get((p, fam), [])]
-            if not rows_all:
-                continue
-            targets = list(dict.fromkeys(r["target"] for r in rows_all))
-            ncol = min(3, len(targets))
-            nrow = int(np.ceil(len(targets) / ncol))
-            fig, axes = plt.subplots(nrow, ncol, figsize=(3.6 * ncol, 2.7 * nrow), squeeze=False)
-            for ax, t in zip(axes.flat, targets):
-                series = [(SERIES[i], p, [r for r in R.get((p, fam), [])
-                                          if r["probe"] == "hidden" and r["target"] == t])
-                          for i, p in enumerate(cmp_pos)]
-                panel(ax, R.get((cmp_pos[0], fam), []), t, [s for s in series if s[2]])
-                ax.set_xlabel("layer")
-            for ax in axes.flat[len(targets):]:
-                ax.axis("off")
-            fig.suptitle(f"{fam}: probe quality at different points in the reasoning trace",
-                         fontsize=10, color=INK, x=0.01, ha="left")
-            fig.legend(*axes.flat[0].get_legend_handles_labels(), loc="upper right", ncol=4,
-                       fontsize=7, frameon=False, bbox_to_anchor=(1, 0.97))
-            fig.tight_layout(rect=(0, 0, 1, 0.90))
-            fig.savefig(os.path.join(out, f"positions_{fam}.png"), dpi=150)
-            plt.close(fig)
+            for n in NOTATIONS:
+                by_pos = {p: own(R.get((p, fam), []), n) for p in cmp_pos}
+                if not any(by_pos.values()):
+                    continue
+                targets = list(dict.fromkeys(r["target"] for rs in by_pos.values() for r in rs))
+                figure(targets, f"{fam} ({n}): probe quality at different points in the reasoning trace",
+                       f"positions_{fam}_{n}.png",
+                       lambda ax, t: panel(ax, by_pos[cmp_pos[0]], t,
+                                           [s for s in [(SERIES[i], "-", p, curve(by_pos[p], "hidden", t))
+                                                        for i, p in enumerate(cmp_pos)] if s[3]]),
+                       legend_top=0.90, bbox=(1, 0.97))
 
 
 if __name__ == "__main__":

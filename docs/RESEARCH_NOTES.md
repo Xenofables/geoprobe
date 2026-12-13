@@ -43,6 +43,7 @@ as over layers.
 | RQ4 | When the model answers wrong, is the representation degraded, or does it encode the model's *own wrong* answer? | Phase 2: `subset=correct/incorrect`, plus the "truth vs belief" analysis (§5) |
 | RQ5 | Is it causal: does intervening on the representation change the answer? | Activation patching / steering (§5) |
 | RQ6 | How do these depend on scale (1.7B/4B/8B) and on thinking vs. non-thinking mode? | Repeat Phase 1/2 |
+| RQ7 | Is the representation tied to the notation? Reword the same problems with complex numbers (`3 - 4i` in the complex plane, or bare `\|z - w\|`): does a probe trained on Cartesian prompts still read the quantity? | Phase 1 on `data/geometry_notations.jsonl`: `transfer` rows, `notations_*.png` (§4 P9) |
 
 RQ1 and RQ2 are the minimum viable result. RQ3–RQ5 are what makes this more than a
 replication.
@@ -147,6 +148,23 @@ generation, and compare accuracy and probe curves.
 **P8: real problems.** The MATH dataset's geometry subset. There are no per-problem latent
 values there, so probe *correctness*, i.e., predict whether the model will answer correctly
 from the `prompt_end` state. That links to the hidden-state verifier literature.
+
+**P9: notation invariance (RQ7).** `DATASET=geometry_notations sbatch run_phase1.sbatch`.
+Each coordinate problem appears as `cartesian`, `complex` (complex plane, geometry words
+kept) and `complex_alg` (only complex algebra: `|z - w|`, `Re((z + w)/2)`, `|z - c| < r`;
+triangle area has no algebraic form). All three share numbers, targets and the train/test
+split. Readings:
+- *Within-notation* curves similar across notations, and *centered transfer* close to them:
+  one shared, notation-independent code for the quantity. This is the strongest result,
+  because in `complex_alg` nothing says "distance".
+- Within-notation high but transfer low: the quantity is computed in every notation, but along
+  notation-specific directions.
+- `complex_alg` within-notation low while `complex` is high: the model computes distance when
+  told it is geometry, not when it only sees `|z - w|`.
+- `transfer_raw` far below `transfer`: the notation shifts activations by a constant offset.
+  That is a format signal, which a single linear probe can't absorb without centering.
+  Centering uses only unlabeled activations of the target notation.
+- Report Spearman alongside R²: it ignores the remaining offset and scale mismatch.
 
 ## 5. Extra analysis ideas (cheap)
 

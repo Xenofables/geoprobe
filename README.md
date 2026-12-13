@@ -14,13 +14,13 @@ regressions that take about a second each on a CPU.
 
 | File | What it does |
 |---|---|
-| `make_dataset.py` | Generates synthetic geometry problems with hidden "target" quantities |
+| `make_dataset.py` | Generates synthetic geometry problems with hidden "target" quantities, in one or more notations |
 | `extract_activations.py` | Runs the model and saves hidden states (`--mode prompt` or `--mode trace`) |
 | `generate_traces.py` | Phase 2: lets the model reason (thinking mode) and saves the exact tokens |
 | `train_probes.py` | Trains per-layer probes and baselines; writes `results.csv` and plots |
 | `common.py` | Shared helpers (chat template, answer parsing) |
-| `config.sh` | Where big files go and which model to use. **Edit once.** |
-| `setup_env.sh` | One-time Python environment and model download |
+| `config.sh` | Where big files go (picked per account: scratch, class-project storage, or home) and which model to use |
+| `setup_env.sh` | One-time Python environment and model download (the sbatch jobs run it themselves if the env is missing) |
 | `run_phase1.sbatch`, `run_phase2.sbatch` | Slurm jobs for Nexus |
 | `tests/smoke_test.sh` | CPU-only check of the dataset + probe code using fake activations |
 | `CLAUDE.md`, `docs/RESEARCH_NOTES.md` | Full project context, data formats, status, roadmap |
@@ -39,4 +39,27 @@ regressions that take about a second each on a CPU.
 
 Each problem stores `prompt_numbers`, the numbers written in the prompt, which feed the
 baselines. Problems with the same numbers always fall in the same train/test split.
+
+## Notations: the same problems in complex-number form
+
+`data/geometry_notations.jsonl` (16,500 problems) words each coordinate problem three ways
+with the same numbers:
+
+| `notation` | Example (distance) |
+|---|---|
+| `cartesian` | Point A is at (1, -3) and point B is at (5, 10). What is the distance between A and B? |
+| `complex` | In the complex plane, point A is 1 - 3i and point B is 5 + 10i. What is the distance between A and B? |
+| `complex_alg` | Let z = 1 - 3i and w = 5 + 10i. Compute \|z - w\|. (no geometry words) |
+
+`train_probes.py` fits probes per notation and also tests each probe unchanged on the
+other notations (`probe=transfer` in `results.csv`, plotted in `notations_*.png`). If a probe
+trained on Cartesian prompts reads the distance out of `|z - w|` prompts, the model uses one
+notation-independent representation of it. Run it with
+`DATASET=geometry_notations sbatch run_phase1.sbatch`. The Cartesian rows are identical to
+`data/geometry.jsonl`, and so are their ids. Regenerate it with:
+
+```
+python make_dataset.py --families midpoint distance triangle_area circle_inside \
+    --notations cartesian complex complex_alg --out data/geometry_notations.jsonl
+```
 
