@@ -119,6 +119,22 @@ thinks and answers normally. Steering pushes layer 17 along the model's own insi
 outside activation minus mean inside), at the template tail and every generated token, against a
 same-length probe direction and random direction; patching swaps an outside problem's template-tail
 states into an inside problem. Background on the two methods follows; activation patching is cleaner.
+
+Results so far. Qwen3-1.7B, thinking (job 8907510): nothing moved the reasoned answer. Qwen3-8B,
+instant answer (job 8907975): pushing along the prompt_end gap or the probe direction, up to 4x
+the gap, moved the score no more than a random push; swapping all tail states had no effect up to
+layer 19 and fully transferred the answer from layer 24 (0.45 at 20, 0.92 at 23). So the answer
+lives in the tail from layer 24, but not along the direction measured at prompt_end. Three
+follow-ups (`--experiments locate steer_pos das`) ask in what form:
+- *locate*: swap one tail token at a time, to find the tokens that carry the answer.
+- *steer_pos*: measure each tail token's own inside->outside gap (live, on training problems) and
+  push every token along its own gap; alpha 1 along a linear mean-difference code would move the
+  answer about all the way (moved ~1).
+- *das* (distributed alignment search, Geiger et al. 2023): learn a k-dim subspace whose swap
+  alone transfers the answer, k = 1, 4, 16, against random subspaces and each token's gap
+  direction. One dimension enough: a linear feature; more needed: a subspace; none small: not
+  linear. Caveat (Makelov et al. 2023): a learned subspace swap can also work by activating a
+  dormant pathway, so check that a 1-dim solution lines up with the tokens' own gaps.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
   family and template with different numbers. Run B and record its hidden state at
   (layer l, position `prompt_end`). Run A with that state replaced by B's, generate, and see

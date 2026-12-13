@@ -6,9 +6,13 @@
 # Qwen3-8B, which also needs a 24GB GPU: SBATCH_GRES=gpu:rtxa5000:1).
 # Needs the Phase 1 activations of data/geometry_notations.jsonl for $MODEL
 # (DATASET=geometry_notations sbatch run_phase1.sbatch).
+# EXPERIMENTS (comma-separated) picks intervene.py's experiments; the default is all for the
+# readout. A run with EXPERIMENTS set writes to its own folder, so earlier runs are kept.
 # Submit from this folder:
 #   class account: sbatch --partition=class --account=class --qos=default run_intervene.sbatch
 #   8B, instant:   MODEL=Qwen/Qwen3-8B READOUT=instant SBATCH_GRES=gpu:rtxa5000:1 sbatch ... run_intervene.sbatch
+#   8B, the form of the answer: MODEL=Qwen/Qwen3-8B READOUT=instant EXPERIMENTS=locate,steer_pos,das \
+#                  SBATCH_GRES=gpu:rtxa5000:1 sbatch ... run_intervene.sbatch
 #SBATCH --job-name=geoprobe-intervene
 #SBATCH --output=%x-%j.out
 #SBATCH --time=03:00:00
@@ -23,7 +27,9 @@ source "$ENV/bin/activate"
 nvidia-smi --query-gpu=name,memory.total --format=csv
 
 READOUT="${READOUT:-think}"
-OUT="results/${TAG}_causal_${READOUT}"
+EXPERIMENTS="${EXPERIMENTS:-}"
+OUT="results/${TAG}_causal_${READOUT}${EXPERIMENTS:+_${EXPERIMENTS//,/-}}"
 python intervene.py --readout "$READOUT" --model "$MODEL" --data data/geometry_notations.jsonl \
-    --acts "$WORK/acts/${TAG}_geometry_notations_prompt" --out "$OUT"
+    --acts "$WORK/acts/${TAG}_geometry_notations_prompt" --out "$OUT" \
+    ${EXPERIMENTS:+--experiments ${EXPERIMENTS//,/ }}
 echo "Plots and CSVs are in $OUT"
