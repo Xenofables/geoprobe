@@ -7,7 +7,7 @@
 #SBATCH --output=%x-%j.out
 #SBATCH --time=01:00:00
 #SBATCH --cpus-per-task=4
-#SBATCH --mem=48gb
+#SBATCH --mem=32gb
 #SBATCH --gres=gpu:rtxa5000:1
 set -euo pipefail
 cd "$SLURM_SUBMIT_DIR"
