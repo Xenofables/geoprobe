@@ -112,30 +112,39 @@ def layers(args, plt):
 
 
 def steer_vs_swap(args, plt):
-    """Qwen3-8B, instant answer (job 8907975): pushing the tail tokens 4x along a direction measured at prompt_end vs
-    swapping their whole state with an opposite problem's, on one scale. A push's 'moved' is its change toward the
-    pushed answer over the mean inside-outside score gap, as intervene.py defines it; that gap, for the same 200 test
-    problems and baseline, is in the later numbers run's summary."""
+    """Qwen3-8B, instant answer, the 12 tail tokens, one scale. Swapping their whole state with an opposite problem's
+    and pushing them 4x along a direction measured at prompt_end (job 8907975) vs pushing each token 1x along its own
+    inside/outside gap, measured at that token (steer_pos, job 8908286), with a random push of that same size. A push's
+    'moved' is its change toward the pushed answer over the mean inside-outside score gap, as intervene.py defines it;
+    for job 8907975 that gap, for the same 200 test problems and baseline, is in the later numbers run's summary."""
     rows = list(csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant", "causal.csv"))))
+    pos = list(csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_locate-steer_pos-das",
+                                                "causal.csv"))))
     gap = json.load(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "summary.json")))["score_gap"]
     fig, ax = plt.subplots(figsize=(6.4, 4.0))
     swap = sorted({int(r["layer"]) for r in rows if r["experiment"] == "patch"})
     ax.plot(swap, [np.mean([float(r["moved"]) for r in rows if r["experiment"] == "patch" and int(r["layer"]) == L])
                    for L in swap], color=SERIES[0], lw=2.4, marker="o", ms=3, label="swap the whole state")
-    for d, c, ls, lab in (("inside_probe", SERIES[1], "-", "push along the probe's direction, x4"),
-                          ("mean_gap", SERIES[2], "-", "push along the inside/outside gap, x4"),
-                          ("random", INK2, "--", "push in a random direction, x4")):
+    own = sorted((int(r["layer"]), float(r["moved"])) for r in pos
+                 if r["experiment"] == "steer_pos" and r["direction"] == "pos_gap" and float(r["value"]) == 1.0)
+    ax.plot(*zip(*own), color=SERIES[1], lw=2.4, marker="o", ms=3,
+            label="push each token along its own gap, x1")
+    for d, c, lab in (("inside_probe", SERIES[3], "push along the probe's direction, x4"),
+                      ("mean_gap", SERIES[2], "push along the end-of-prompt gap, x4")):
         pts = sorted((int(r["layer"]), float(r["toward"]) / gap) for r in rows
                      if r["experiment"] == "steer" and r["direction"] == d and float(r["value"]) == 4.0)
-        ax.plot([L for L, _ in pts], [m for _, m in pts], color=c, lw=2, ls=ls, marker="o", ms=3, label=lab)
-    ax.set_ylim(-0.1, 1.08)
+        ax.plot(*zip(*pts), color=c, lw=1.3, marker="o", ms=2.5, label=lab)
+    rnd = sorted((int(r["layer"]), float(r["moved"])) for r in pos
+                 if r["experiment"] == "steer_pos" and r["direction"] == "pos_random" and float(r["value"]) == 1.0)
+    ax.plot(*zip(*rnd), color=INK2, lw=1.5, ls="--", marker="o", ms=2.5,
+            label="random push, same size as orange")
+    ax.set_ylim(-0.1, 1.12)
     ax.set_xlabel("layer edited")
     ax.set_ylabel("how far the answer moved\n(0 = unchanged, 1 = all the way)")
     ax.grid(axis="y", color=GRID, lw=0.8)
     ax.set_axisbelow(True)
     ax.legend(fontsize=7, frameon=False, loc="upper left")
-    ax.set_title("Same tokens, same layers: swapping moves the answer, pushing doesn't", fontsize=9, color=INK,
-                 loc="left")
+    ax.set_title("Pushing works along each token's own direction, not the probe's", fontsize=9, color=INK, loc="left")
     fig.tight_layout()
     return fig
 
