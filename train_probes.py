@@ -104,7 +104,10 @@ def score(y, p, kind):
         out["auroc"] = float(roc_auc_score(y, p)) if len(np.unique(y)) == 2 else float("nan")
         out["main"] = out["auroc"]
     else:
-        out = dict(r2=float(r2_score(y, p)), spearman=float(spearmanr(y, p).statistic))
+        # A constant prediction has no rank order (e.g. layer 0, where the probed token's
+        # embedding is identical in every prompt): Spearman is undefined there.
+        rho = float(spearmanr(y, p).statistic) if np.ptp(p) > 0 else float("nan")
+        out = dict(r2=float(r2_score(y, p)), spearman=rho)
         out["main"] = out["r2"]
     return out
 

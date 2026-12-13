@@ -15,6 +15,7 @@ fi
 export WORK
 export HF_HOME="$WORK/hf_cache"     # keep model downloads out of your home quota
 export PIP_CACHE_DIR="$WORK/pip_cache"  # same for pip's download cache
+export PYTHONUNBUFFERED=1  # job logs show each line as it is printed, not in 8KB bursts
 ENV="$WORK/venv"
 
 # Which model to probe. Start small, then scale up:
