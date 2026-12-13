@@ -15,9 +15,10 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
                   the geometry says? (intervene.py --experiments numbers)
   number_dial.png the same numbers nudged inside the model instead, by layer: does the nudge change the score
                   the way rewriting the number does?
-  distance_push.png  the model's own distance to the center pushed at the point's tokens, by layer: does it
-                  change the score the way rewriting the radius does? (job 8911085, intervene.py at 8d345aa;
-                  the same push is now step_push's dist at the "point" site)
+  steps_read.png  each step of the inside test ((px - cx)^2 ... distance - r), layer x token: how well it can be
+                  read, above the numbers taken one at a time (intervene.py --experiments intermediates)
+  steps_used.png  the same steps pushed at each token: does the answer move the way geometry predicts?
+                  (intervene.py --experiments step_push)
 
 Usage: python summary_figures.py --results results --data data/geometry_notations.jsonl --out results/figures
 """
@@ -256,33 +257,6 @@ def number_dial(args, plt):
     return fig
 
 
-def distance_push(args, plt):
-    """Qwen3-8B (job 8911085, intervene.py at 8d345aa): the point's tokens pushed along d(state)/d(distance to the
-    center), the stated numbers held fixed, vs the radius rewritten by the opposite amount in the question, by layer:
-    correlation of the two score changes over the test problems, with same-size controls."""
-    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_distance", "causal.csv")))
-            if r["experiment"] == "distance"]
-    fig, ax = plt.subplots(figsize=(6.4, 4.0))
-    for name, color, lw, ls, ms, label in (
-            ("point_x", "#8AA4C8", 1.4, "-", 2.5, "the point's x value, same size"),
-            ("random", INK2, 1.6, ":", 2.5, "random direction, same size"),
-            ("distance", SERIES[1], 2.6, "-", 3.5, "distance to the center")):
-        L, v = zip(*sorted((int(r["layer"]), float(r["corr"])) for r in rows if r["direction"] == name))
-        ax.plot(L, v, color=color, lw=lw, ls=ls, marker="o", ms=ms, label=label)
-    ax.set_ylim(-0.2, 1.0)
-    ax.set_xticks(sorted({int(r["layer"]) for r in rows}))
-    ax.set_xlabel("layer edited")
-    ax.set_ylabel("correlation with rewriting the radius\n(1 = same effect on every problem)")
-    ax.grid(axis="y", color=GRID, lw=0.8)
-    ax.set_axisbelow(True)
-    handles, labels = ax.get_legend_handles_labels()
-    ax.legend(handles[::-1], labels[::-1], fontsize=7, frameon=False, loc="upper left")
-    ax.set_title("Pushing the model's own distance at the point vs rewriting the radius", fontsize=9, color=INK,
-                 loc="left")
-    fig.tight_layout()
-    return fig
-
-
 STEP_LABEL = {"dx2": "(px − cx)²", "dy2": "(py − cy)²", "dist2": "distance²", "dist": "distance", "margin": "distance − r"}
 SITE_LABEL = {**NUMBER_LABEL, "p1": "center )", "p2": "point )", "?": "?", "problem_end": "end of question",
               "t4": "end of prompt", "t11": "{", "point": "point, all 3"}
@@ -370,7 +344,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
                        ("steer_vs_swap", steer_vs_swap), ("text_edits", text_edits), ("number_dial", number_dial),
-                       ("distance_push", distance_push), ("steps_read", steps_read), ("steps_used", steps_used)):
+                       ("steps_read", steps_read), ("steps_used", steps_used)):
         fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
         plt.close(fig)
