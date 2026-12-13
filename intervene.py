@@ -77,6 +77,12 @@ DEFAULTS = dict(  # per readout; layer lists left None are set from the model's 
                  n=200, batch_size=25))
 
 
+def moved(s, s_a, s_b):
+    """How far edited A scores (s) went from A's own (s_a) toward B's (s_b), for pairs all swapped the same way:
+    0 = unchanged, 1 = all the way."""
+    return float((s - s_a).mean() / (s_b - s_a).mean())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--readout", choices=list(DEFAULTS), required=True)
@@ -354,7 +360,7 @@ def main():
 
         def swap_row(experiment, direction, L, A_, B_, s, value=0, **extra):
             row = dict(experiment=experiment, direction=direction, layer=L, value=value,
-                       moved=float((s - base[A_]).mean() / (base[B_] - base[A_]).mean()),
+                       moved=moved(s, base[A_], base[B_]),
                        gets_B=float(((s > cut) == base_dec[B_]).mean()), **extra)
             results.append(row)
             return row
@@ -464,7 +470,8 @@ def main():
                     loss.backward()
                     opt.step()
                     sv = s.detach().cpu().numpy()
-                    hist.append((float(loss), (sv - fit_s[a]).mean() / (fit_s[b] - fit_s[a]).mean()))
+                    hist.append((loss.item(), np.mean([moved(sv[h], fit_s[a[h]], fit_s[b[h]])     # per direction
+                                                       for h in (slice(None, hb), slice(hb, None))])))
                     if step % 100 == 0:
                         lo, mv = np.mean(hist[-100:], axis=0)
                         print(f"das L{L:<3d} k={k:<3d} step {step}: loss {lo:.3f} | training pairs moved {mv:+.2f} | "

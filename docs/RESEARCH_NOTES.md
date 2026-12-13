@@ -135,6 +135,23 @@ follow-ups (`--experiments locate steer_pos das`) ask in what form:
   direction. One dimension enough: a linear feature; more needed: a subspace; none small: not
   linear. Caveat (Makelov et al. 2023): a learned subspace swap can also work by activating a
   dormant pathway, so check that a 1-dim solution lines up with the tokens' own gaps.
+
+Qwen3-8B, job 8908286 (`results/qwen3-8b_causal_instant_locate-steer_pos-das`). The answer is
+stored linearly, as one direction, on the last prompt token `{` (of `\boxed{`):
+- *locate*: swapping `{` alone moves 0.39 (layer 20), 0.60 (22), 0.90 (24), 0.96 (32); `boxed`
+  0.05-0.09; every other tail token, prompt_end included, 0.00 at every layer.
+- *steer_pos*: the inside->outside gap at `{` is 7-18% of the activation (prompt_end: under 2%)
+  and orthogonal to the prompt_end gap. Pushing each token along its own gap moves 1.04-1.07 at
+  alpha 1 from layer 24 (0.53 at 20), linear in alpha, every flippable decision flipped by alpha
+  2; a random direction of the same size per token moves at most 0.13. `{` alone gives 0.94-1.01,
+  and the per-token effects add up.
+- *das*: swapping each token's natural gap direction alone (untrained) transfers what the full
+  swap does: 0.44 vs 0.45 at layer 20, 0.96-1.02 at 24 and 28. Learned subspaces do no better
+  with k = 4 or 16 than with k = 1; random ones 0. At layer 20 the learned ones move 0.88-1.00,
+  past the full swap's 0.45: the overshoot of the caveat above, so the evidence rests on the
+  untrained direction.
+So the probes' prompt_end reading (AUROC 0.96) is an unused copy; the answer the model gives is
+read from one direction at `{`, written there between layers 20 and 24.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
   family and template with different numbers. Run B and record its hidden state at
   (layer l, position `prompt_end`). Run A with that state replaced by B's, generate, and see
