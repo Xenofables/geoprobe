@@ -2,8 +2,9 @@
 Summary figures for the write-up, drawn from saved results (no GPU, nothing re-run on the model):
   layers.png      probe R^2 for the distance between two points, layer by layer (Qwen3-1.7B and 8B), against
                   baselines that see only the stated numbers
-  baselines.png   best probe R^2 at prompt_end (Qwen3-1.7B and 8B) vs baselines that see only the stated
-                  numbers: linear, each number on its own (any curve, summed), degree-2 products
+  baselines.png   best probe R^2 at prompt_end (Qwen3-1.7B and 8B) vs regressions that see only the stated
+                  numbers: linear and each number on its own (any curve, summed) as baselines, and the numbers'
+                  squares and products as a ceiling (distance squared is exactly a sum of them)
   wording.png     Qwen3-8B circle problems, layer by layer: a probe fit and tested on each wording, and the
                   coordinates probe tested unchanged on the complex wordings
   screen.png      can each model answer at once? AUROC of its instant yes/no score (screen_readout.py)
@@ -32,7 +33,10 @@ TARGETS = [("distance", "dist", "distance between\ntwo points"),
            ("circle_inside", "dist_to_center", "distance to the\ncircle's center"),
            ("circle_inside", "margin", "distance minus\nradius")]
 MODELS = [("qwen3-8b", "Qwen3-8B"), ("qwen3-1.7b", "Qwen3-1.7B")]
-BASE_LABEL = {"linear": "numbers, linear", "additive": "each number on its own", "poly2": "numbers, degree-2"}
+BASE_LABEL = {  # degree-2 is handed the squares and products the distance formula is built from: a ceiling
+    "linear": "baseline: the numbers, straight line",
+    "additive": "baseline: each number on its own",
+    "poly2": "ceiling: the numbers' squares and products"}
 NUMBER_LABEL = {"p1.x": "center x", "p1.y": "center y", "r": "radius", "p2.x": "point x", "p2.y": "point y"}
 WORDING = {"cartesian": "coordinates", "complex": "complex plane", "complex_alg": "algebra"}
 PROMPT_END = dict(position="prompt_end", subset="all")   # every probe row these figures read
@@ -95,7 +99,7 @@ def layers(args, plt):
         ax.annotate(f"{v[i]:.2f} at layer {L[i]}", (L[i], v[i]), xytext=(L[i] + dx, v[i] + dy), ha="center",
                     fontsize=8, color=c, arrowprops=dict(arrowstyle="-", color=c, lw=0.8))
     for b, ls in zip(BASELINES, ("--", "-.", ":")):
-        ax.axhline(base[("distance", "dist", b)], color=INK2, ls=ls, lw=1, label=f"baseline: {BASE_LABEL[b]}")
+        ax.axhline(base[("distance", "dist", b)], color=INK2, ls=ls, lw=1, label=BASE_LABEL[b])
     ax.set_xlabel("layer (0 = the token itself, before any block)")
     ax.set_ylabel("test R², distance between two points")
     ax.set_ylim(-0.08, 1.05)
@@ -170,7 +174,7 @@ def baselines(args, plt):
     best = {(tag, f, t): max(own_probe(tag, args.results, f, t)[1]) for tag, _ in MODELS for f, t, _ in TARGETS}
     series = [(f"{name} (probe on its activations)", [best[(tag, f, t)] for f, t, _ in TARGETS], c)
               for (tag, name), c in zip(MODELS, SERIES)]
-    series += [(f"baseline: {BASE_LABEL[b]}", [base[(f, t, b)] for f, t, _ in TARGETS], c)
+    series += [(BASE_LABEL[b], [base[(f, t, b)] for f, t, _ in TARGETS], c)
                 for b, c in zip(BASELINES, ["#c9c9c9", "#9a9a9a", "#5f5f5f"])]
     fig, ax = plt.subplots(figsize=(9, 3.8))
     w = 0.16
