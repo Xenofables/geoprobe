@@ -258,30 +258,33 @@ def number_dial(args, plt):
 
 
 STEP_LABEL = {"dx2": "(px − cx)²", "dy2": "(py − cy)²", "dist2": "distance²", "dist": "distance", "margin": "distance − r"}
-SITE_LABEL = {**NUMBER_LABEL, "p1": "center )", "p2": "point )", "?": "?", "problem_end": "end of question",
-              "t4": "end of prompt", "t11": "{", "point": "point, all 3"}
+# the step maps follow the swap heatmap they sit beside (intervene.py's locate panel): its layers, its site names
+# (tail tokens by their text), a one-decimal number in every cell, white to blue over 0-1
+GRID_LAYERS = list(range(4, 33, 4))
+SITE_LABEL = {"t4": "\\n", "t11": "{", "point": "p2.x+p2.y+p2"}
 
 
-def step_grids(plt, rows, steps, sites, key, title):
-    """One layer x token heatmap per step of the inside test, on one 0-1 color scale."""
+def step_grids(plt, rows, steps, sites, key, title, nrows):
+    """One layer x token heatmap per step of the inside test, in the swap heatmap's style, nrows rows of them."""
     from matplotlib.colors import LinearSegmentedColormap
     heat = LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]])
-    layers = sorted({int(r["layer"]) for r in rows})
     val = {(r["direction"], r["site"], int(r["layer"])): float(r[key]) for r in rows}
-    fig, axes = plt.subplots(1, len(steps), figsize=(2.3 * len(steps) + 0.8, 4.6), sharey=True, layout="constrained")
-    for ax, (q, name) in zip(axes, steps.items()):
-        M = np.array([[val[(q, s, L)] for s in sites] for L in layers])
-        im = ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
-        if len(layers) * len(sites) <= 80:                       # small grids carry their numbers
-            for (i, j), v in np.ndenumerate(M):
-                ax.text(j, i, f"{v:.2f}".lstrip("0").replace("-0", "-"), ha="center", va="center", fontsize=6,
-                        color="white" if v > 0.6 else INK)
-        ax.set_xticks(range(len(sites)), [SITE_LABEL[s] for s in sites], rotation=60, ha="right", fontsize=7)
-        ax.set_yticks(range(len(layers)), layers, fontsize=7)
+    ncols = -(-len(steps) // nrows)
+    fig, axes = plt.subplots(nrows, ncols, figsize=(0.34 * len(sites) * ncols + 1.0, 3.1 * nrows + 0.4),
+                             squeeze=False, layout="constrained")
+    for ax, (q, name) in zip(axes.flat, steps.items()):
+        M = np.array([[val[(q, s, L)] for s in sites] for L in GRID_LAYERS])
+        ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
+        for (i, j), v in np.ndenumerate(M):
+            ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, color="white" if v > 0.6 else INK)
+        ax.set_xticks(range(len(sites)), [SITE_LABEL.get(s, s) for s in sites], rotation=60, ha="right", fontsize=8)
+        ax.set_yticks(range(len(GRID_LAYERS)), GRID_LAYERS)
         ax.set_title(name, fontsize=10, color=INK)
         ax.spines[:].set_visible(False)
-    axes[0].set_ylabel("layer")
-    fig.colorbar(im, ax=axes, shrink=0.7, pad=0.01)
+    for ax in axes.flat[len(steps):]:
+        ax.set_visible(False)
+    for row in axes:
+        row[0].set_ylabel("layer")
     fig.suptitle(title, fontsize=10, color=INK, x=0.01, ha="left")
     return fig
 
@@ -293,7 +296,7 @@ def steps_read(args, plt):
                                                        "causal.csv"))) if r["experiment"] == "intermediates"]
     sites = list(dict.fromkeys(r["site"] for r in rows))
     return step_grids(plt, rows, STEP_LABEL, sites, "gain",
-                      "Where each step can be read: test R² above the written numbers taken one at a time")
+                      "Where each step can be read: test R² above the written numbers taken one at a time", nrows=2)
 
 
 def steps_used(args, plt):
@@ -306,7 +309,7 @@ def steps_used(args, plt):
     steps = {q: STEP_LABEL[q] for q in ("dx2", "dy2", "dist2")} | {"dist": "distance (= distance − r here)"}
     sites = list(dict.fromkeys(r["site"] for r in rows))
     return step_grids(plt, rows, steps, sites, "corr",
-                      "Where each step is used: pushing it there vs what geometry predicts (correlation)")
+                      "Where each step is used: pushing it there vs what geometry predicts (correlation)", nrows=1)
 
 
 def text_edits(args, plt):
