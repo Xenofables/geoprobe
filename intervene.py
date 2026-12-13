@@ -54,6 +54,11 @@ Experiments (--experiments; think runs steer and patch, instant any):
              Slope 1 and high correlation: the answer is computed from that internal distance.
              Controls of the same size at each token: a random direction, and the token's d(state)/d(x)
              (a written number, not distance).
+  intermediates  where each step of the inside test can be read, nothing edited. At every problem site,
+             prompt_end and "{", for each listed layer: a ridge probe (train_probes.Probe) for (px - cx)^2,
+             (py - cy)^2, dist^2, dist and dist - r, fit on the fit problems and scored (R^2) on the test
+             problems. gain = R^2 minus the R^2 of the stated numbers alone, each through any function of
+             its own (number_features "additive"): a site that beats it holds the numbers combined.
 
 Metrics (instant)
   moved    how far A's score went toward B's: mean(s - s_A) / mean(s_B - s_A); 0 = unchanged, 1 = all
@@ -86,17 +91,17 @@ import os
 import time
 
 import numpy as np
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import r2_score, roc_auc_score
 
 from common import answer_now_prompt, char_to_token, chat_prompt, is_correct, load_jsonl, load_model, yes_no_ids
 from make_dataset import render
-from train_probes import GRID, INK, INK2, SERIES, Probe, build_targets, group_split
+from train_probes import GRID, INK, INK2, SERIES, Probe, build_targets, group_split, number_features
 
 FAMILY = "circle_inside"  # the one family with a yes/no answer to read and flip
 NUMBERS = ("p1.x", "p1.y", "r", "p2.x", "p2.y")  # its stated numbers: center, radius, point
 ANCHORS = ("p1.x", "p1.y", "p1", "r", "p2.x", "p2.y", "p2", "?", "problem_end")  # sites in the problem text
 DIST_SITES = ("p2.x", "p2.y", "p2")  # the point's tokens: where the answer gathers before "{" (job 8908991)
-EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers", "distance")
+EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers", "distance", "intermediates")
 DEFAULTS = dict(  # per readout; layer lists left None are set from the model's depth in main()
     think=dict(experiments=["steer", "patch"], layers=[17], alphas=[1.0, 2.0], patch_layers=[8, 12, 16, 20, 24],
                n=60, batch_size=30),
@@ -157,6 +162,18 @@ def margin(points, slots):
     return center_distance(points) - slots["r"]
 
 
+# The steps of "is the point inside the circle?", in order. Each needs stated numbers combined (dx alone would not:
+# px - cx is a sum of one function of each number), so reading one beyond what any function of each number on its
+# own explains (number_features "additive") means the model computed it.
+INTERMEDIATES = {
+    "dx2": lambda points, slots: (points[1][0] - points[0][0]) ** 2,      # (px - cx)^2
+    "dy2": lambda points, slots: (points[1][1] - points[0][1]) ** 2,      # (py - cy)^2
+    "dist2": lambda points, slots: center_distance(points) ** 2,
+    "dist": lambda points, slots: center_distance(points),
+    "margin": margin,                                                     # dist - r
+}
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--readout", choices=list(DEFAULTS), required=True)
@@ -179,6 +196,7 @@ def main():
     ap.add_argument("--number_layers", type=int, nargs="+")
     ap.add_argument("--number_shifts", type=int, nargs="+", default=[-2, 2], help="numbers: value changes (delta)")
     ap.add_argument("--distance_layers", type=int, nargs="+")
+    ap.add_argument("--intermediate_layers", type=int, nargs="+")
     ap.add_argument("--distance_shifts", type=int, nargs="+", default=[-2, 2],
                     help="distance: changes of the internal distance (delta), matched by radius - delta in the text")
     ap.add_argument("--n", type=int, help="test problems (half inside, half outside)")
@@ -218,12 +236,14 @@ def main():
         das_layers=list(range(half + 2, n_blocks - 7, 4)),
         number_layers=sorted({2, 4, 6, 8, *range(12, half + 3, 4)}),
         # while the point's tokens still carry the answer, and one layer after (job 8908991: gone by layer 24 of 36)
-        distance_layers=list(range(8, half + 7, 4)))
+        distance_layers=list(range(8, half + 7, 4)),
+        intermediate_layers=list(range(2, n_blocks, 2)))
     for k, v in by_depth.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
     layers_of = dict(steer=args.layers, locate=args.locate_layers, steer_pos=args.steer_pos_layers,
-                     das=args.das_layers, numbers=args.number_layers, distance=args.distance_layers)
+                     das=args.das_layers, numbers=args.number_layers, distance=args.distance_layers,
+                     intermediates=args.intermediate_layers)
     check_layers = sorted({L for e, ls in layers_of.items() if e in ex for L in ls})
     gap_layers = sorted({L for e in ("steer_pos", "das") if e in ex for L in layers_of[e]})
 
@@ -718,6 +738,43 @@ def main():
                       + f" | push {pct:.1f}% of the state")
                 save()
 
+        if "intermediates" in ex:
+            sites = list(ANCHORS) + [f"t{S + PE}", TAIL[-1]]      # the problem's sites, prompt_end and "{"
+            Ls = args.intermediate_layers
+            states = {L: [] for L in Ls}
+            for k in range(0, len(probs), bs):                      # every test and fit problem, all layers at once
+                _, cap, _ = forward(np.arange(k, min(k + bs, len(probs))), capture={L: (L, sites) for L in Ls})
+                for L in Ls:
+                    states[L].append(cap[L].float().cpu().numpy())
+            states = {L: np.concatenate(v) for L, v in states.items()}                 # (problems, sites, d)
+            names = list(INTERMEDIATES)
+            Yq = np.array([[f(r["points"], r["slots"]) for f in INTERMEDIATES.values()] for r in probs])
+            kinds_q = ["reg"] * len(names)
+            fit_ix, test_ix = nt + np.arange(len(fit)), np.arange(nt)
+
+            def r2s(X):
+                """Test R^2 of each intermediate from features X of every problem, fit on the fit problems."""
+                P = Probe(X[fit_ix], Yq[fit_ix], kinds_q).predict(X[test_ix])
+                return {n: float(r2_score(Yq[test_ix, q], P[:, q])) for q, n in enumerate(names)}
+
+            nums = np.array([[number(r, f) for f in NUMBERS] for r in probs], dtype=float)
+            base_r2 = {kind: r2s(number_features(nums, kind)) for kind in ("linear", "additive")}
+            summary["intermediate_baselines"] = base_r2
+            print("intermediates: R2 from the stated numbers alone | " + " | ".join(
+                f"{n}: straight line {base_r2['linear'][n]:+.2f}, each on its own {base_r2['additive'][n]:+.2f}"
+                for n in names))
+            for L in Ls:
+                best = {}
+                for j, s in enumerate(sites):
+                    for n, r2 in r2s(states[L][:, j]).items():
+                        results.append(dict(experiment="intermediates", direction=n, layer=L, site=s, r2=r2,
+                                            gain=r2 - base_r2["additive"][n]))
+                        if n not in best or r2 > best[n][1]:
+                            best[n] = (s, r2)
+                print(f"intermediates L{L:<3d} best token | " + " | ".join(
+                    f"{n}: {label[s]} ({s}) {r2:.2f} ({r2 - base_r2['additive'][n]:+.2f})" for n, (s, r2) in best.items()))
+                save()
+
     else:
         def think_row(experiment, direction, L, value, res, t0):
             preds = np.array([p == "yes" for p, _, _, _ in res])
@@ -882,6 +939,23 @@ def plot(results, args, ex, sites, label):
                     lines(ax, "layer edited", f"{what}: internal edit vs radius edit",
                           f"pushing distance at the point's tokens ({what})")
                 panels.append(p_distance)
+        if "intermediates" in ex:
+            def p_intermediates(ax):
+                rs, names = rows("intermediates"), list(INTERMEDIATES)
+                cols = [s for s in sites if any(r["site"] == s for r in rs)]
+                best = {(n, s): max((r for r in rs if r["direction"] == n and r["site"] == s), key=lambda r: r["gain"])
+                        for n in names for s in cols}
+                M = np.array([[best[(n, s)]["gain"] for s in cols] for n in names])
+                ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
+                for (i, j), v in np.ndenumerate(M):
+                    ax.text(j, i, f"{v:.2f}\nL{best[(names[i], cols[j])]['layer']}", ha="center", va="center",
+                            fontsize=5, color="white" if v > 0.6 else INK)
+                ax.set_xticks(range(len(cols)), [label[s] if s.startswith("t") else s for s in cols],
+                              rotation=60, ha="right", fontsize=7)
+                ax.set_yticks(range(len(names)), names)
+                ax.spines[:].set_visible(False)
+                title(ax, "R2 above each number on its own (best layer)")
+            panels.append(p_intermediates)
     else:
         if "steer" in ex:
             def p_think_steer(ax):
