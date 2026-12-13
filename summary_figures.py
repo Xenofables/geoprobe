@@ -18,8 +18,8 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
                   swapped (the radius's value; the point's distance and squared offsets) on the same rows
   steps_read.png  each step of the inside test ((px - cx)^2 ... distance - r), layer x token: how well it can be
                   read, above the numbers taken one at a time (intervene.py --experiments intermediates)
-  steps_used.png  the same steps swapped with an opposite problem's at each token, beside the whole token:
-                  how much of the answer each carries (intervene.py --experiments step_swap)
+  steps_used.png  the point's three tokens swapped with an opposite problem's, whole or only along one step's
+                  direction, by layer: how much of the answer each carries (intervene.py --experiments step_swap)
 
 Usage: python summary_figures.py --results results --data data/geometry_notations.jsonl --out results/figures
 """
@@ -285,18 +285,30 @@ def steps_read(args, plt):
 
 
 def steps_used(args, plt):
-    """Qwen3-8B (intervene.py --experiments step_swap, job 8914327): how far the answer moves when a token's whole
-    state, or only its component along one step's direction, is swapped with an opposite problem's (both directions
-    averaged), at each token or the point's three tokens together. distance and distance - r share one map: with the
-    radius held fixed in the fit their directions are the same."""
+    """Qwen3-8B (intervene.py --experiments step_swap, job 8914327): at the point's three tokens together, how far the
+    answer moves when their whole state, or only their component along one step's direction, is swapped with an
+    opposite problem's (both directions averaged), by layer."""
     rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_step_swap", "causal.csv")))
-            if r["experiment"] == "step_swap"]
-    steps = ({"whole": "the whole token"} | {q: STEP_LABEL[q] for q in ("dx2", "dy2", "dist2")}
-             | {"dist": "distance (= distance − r here)"})
-    sites = list(dict.fromkeys(r["site"] for r in rows))
-    return step_grids(plt, rows, steps, sites, "moved",
-                      "How much of the answer each step carries: swapping only it with an opposite problem's (moved)",
-                      nrows=2)
+            if r["experiment"] == "step_swap" and r["site"] == "point"]
+    val, _ = cell_means(rows, "moved")
+    layers = sorted({L for _, _, L in val})
+    fig, ax = plt.subplots(figsize=(6.4, 4.0))
+    for q, c, lw, ls, label in (("whole", SERIES[0], 2.4, "-", "swap the whole state"),
+                                ("dist", SERIES[1], 2.4, "-", "swap only the distance"),
+                                ("dx2", SERIES[2], 1.4, "-", "swap only (px − cx)²"),
+                                ("dy2", SERIES[6], 1.4, "-", "swap only (py − cy)²"),
+                                ("random", INK2, 1.5, "--", "swap a random direction")):
+        ax.plot(layers, [val[(q, "point", L)] for L in layers], color=c, lw=lw, ls=ls, marker="o", ms=3, label=label)
+    ax.set_ylim(-0.05, 0.6)
+    ax.set_xticks(layers)
+    ax.set_xlabel("layer swapped")
+    ax.set_ylabel("how far the answer moved\n(0 = unchanged, 1 = all the way)")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=7, frameon=False, loc="upper left")
+    ax.set_title("The point's three tokens, swapped with an opposite problem's", fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
+    return fig
 
 
 def number_rows(args):
