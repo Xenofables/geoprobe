@@ -61,6 +61,10 @@ the quantity. For yes/no targets, `main` = AUROC, where 0.5 is chance.
 3. For a nonlinear target (`dist`, `dist_to_center`, `height`, `area`), the probe clearly
    beats `numbers_linear` at middle or late layers, but not at layer 0. **This is the core
    RQ1 claim.**
+   The probe also clearly beats `numbers_additive` (any function of each number on its own,
+   summed): then the model has combined numbers (a distance needs x1*x2), not just stored each
+   one in a curved code. Qwen3-1.7B, prompt_end: dist 0.79 vs 0.17, dist_to_center 0.83 vs
+   0.07, margin 0.86 vs 0.30; triangle orientation stays at chance (0.50 vs 0.56).
 4. The probe approaches or beats `numbers_poly2`. That baseline is deliberately strong
    (`dist_sq` is exactly degree 2, so it gets 1.0 there). Matching it means the model's
    internal computation is about as good as an explicit quadratic feature map.
@@ -152,6 +156,16 @@ stored linearly, as one direction, on the last prompt token `{` (of `\boxed{`):
   untrained direction.
 So the probes' prompt_end reading (AUROC 0.96) is an unused copy; the answer the model gives is
 read from one direction at `{`, written there between layers 20 and 24.
+
+That is how the answer is stored, not whether it comes from geometry. Next (`--experiments
+locate numbers`): `locate` now also swaps single tokens of the problem itself (each number's last
+token, the tokens closing the center and the point, the `?`), to trace where the answer forms
+before it reaches `{`; `numbers` changes a stated number inside the model (push the number's token
+along d(state)/d(value)) and compares each problem's score change with writing value + 2 in the
+text. Moving the point right should push it out when it is right of the center and in when it is
+left, so the text edits' score changes should track -d(dist - r)/d(value); an internal edit that
+reproduces them problem by problem feeds the same distance computation, and the layer where that
+stops working is where the coordinates have been consumed.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
   family and template with different numbers. Run B and record its hidden state at
   (layer l, position `prompt_end`). Run A with that state replaced by B's, generate, and see

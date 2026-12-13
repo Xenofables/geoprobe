@@ -6,10 +6,13 @@ What gets trained: ridge regressions (and ridge classifiers for yes/no targets).
 model is never trained or changed. Each fit takes about a second on a CPU.
 
 Baselines and controls (all in results.csv):
-  numbers_linear  ridge on the raw numbers stated in the prompt. If the hidden-state probe
-                  beats this, the model has computed something that is not a linear function
-                  of what it read, e.g. a distance.
-  numbers_poly2   ridge on all degree-2 products of those numbers (stronger baseline).
+  numbers_linear    ridge on the raw numbers stated in the prompt. If the hidden-state probe
+                    beats this, the model has computed something that is not a linear function
+                    of what it read, e.g. a distance.
+  numbers_additive  ridge on any function of each number on its own, summed (one indicator per
+                    number and value). Beating it means the model COMBINED numbers: a distance
+                    needs products like x1*x2, which no per-number encoding holds, however curved.
+  numbers_poly2     ridge on all degree-2 products of those numbers (stronger baseline).
   shuffled        the probe refit at its best layer with training labels shuffled.
                   It should score about 0 R^2 / 0.5 AUROC; if not, the split is leaking.
   layer 0         the embedding layer, plotted as the first point of each curve.
@@ -39,16 +42,33 @@ import numpy as np
 from scipy.stats import spearmanr
 from sklearn.linear_model import RidgeCV
 from sklearn.metrics import r2_score, roc_auc_score
-from sklearn.preprocessing import PolynomialFeatures
+from sklearn.preprocessing import OneHotEncoder, PolynomialFeatures
 
 from common import load_jsonl
 from make_dataset import NOTATIONS
 
 ALPHAS = np.logspace(-1, 6, 15)
+BASELINES = {  # number_features kind -> (line style, plot label)
+    "linear": ("--", "baseline: stated numbers, linear"),
+    "additive": ("-.", "baseline: each stated number on its own"),
+    "poly2": (":", "baseline: stated numbers, degree-2")}
 COMPARE_POSITIONS = ["prompt_end", "think_50", "pre_mention", "think_end"]
 # reference categorical palette, fixed order; gray tones for reference lines and text
 SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600"]
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
+
+
+def number_features(nums, kind):
+    """Features of the stated numbers (rows x numbers, in each family's fixed order) for a baseline:
+    linear    the numbers themselves
+    additive  one indicator per (number, value): any function of each number on its own, summed.
+              Nothing that combines numbers, such as the x1*x2 inside (x1 - x2)^2.
+    poly2     the numbers and all their degree-2 products"""
+    if kind == "linear":
+        return nums
+    if kind == "additive":  # categories from all rows: no labels involved, and unseen values get 0
+        return OneHotEncoder(sparse_output=False).fit_transform(nums)
+    return PolynomialFeatures(2, include_bias=False).fit_transform(nums)
 
 
 def group_split(groups, test_frac, seed):
@@ -173,14 +193,14 @@ def main():
                     cells[n] = m
 
             # baselines that see only the stated numbers
-            poly2 = PolynomialFeatures(2, include_bias=False).fit_transform(nums)
+            feats = {name: number_features(nums, name) for name in BASELINES}
             base = {}
             for n, m in cells.items():
                 base[n] = dict(position=pos, family=fam, notation=n, train_notation=n,
                                n_train=int((tr & m).sum()), n_test=int((te & m).sum()))
-                for bname, F in [("numbers_linear", nums), ("numbers_poly2", poly2)]:
+                for name, F in feats.items():
                     P = Probe(F[tr & m], Y[tr & m], kinds).predict(F[te & m])
-                    add_scores(results, base[n], bname, -1, Y[te & m], P, names, kinds)
+                    add_scores(results, base[n], f"numbers_{name}", -1, Y[te & m], P, names, kinds)
 
             # hidden-state probes, layer by layer; each fit is tested on every notation
             best = {}  # (train notation, test notation, target) -> (layer index, score)
@@ -267,9 +287,8 @@ def plot(results, out):
             pts = sorted(pts, key=lambda r: r["layer"])
             ax.plot([r["layer"] for r in pts], [r["main"] for r in pts], color=color, lw=2, ls=ls,
                     marker="o", ms=3, label=label)
-        for probe, ls, lab in [("numbers_linear", "--", "baseline: stated numbers, linear"),
-                               ("numbers_poly2", ":", "baseline: stated numbers, degree-2")]:
-            b = curve(rows, probe, target)
+        for name, (ls, lab) in BASELINES.items():
+            b = curve(rows, f"numbers_{name}", target)
             if b:
                 ax.axhline(b[0]["main"], color=INK2, ls=ls, lw=1, label=lab)
         sh = curve(rows, "shuffled", target)

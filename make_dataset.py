@@ -9,6 +9,9 @@ Each problem records:
   targets         - hidden quantities to probe for. Most are NOT written in the prompt,
                     so a probe that recovers them means the model computed them internally.
   target_types    - "reg" (continuous) or "clf" (binary)
+  points, slots   - what the template was filled with (render() rebuilds the prompt from them)
+  spans           - [start, end) character span in the prompt of each field's first mention:
+                    slots (r, a, ...), points (p1, ...) and their coordinates (p1.x, p1.y, ...)
 
 Families:
   midpoint       linear control: midpoint coordinates are linear in the stated numbers
@@ -36,6 +39,7 @@ import argparse
 import json
 import math
 import random
+import string
 
 FINAL = "Put your final answer in \\boxed{}."
 
@@ -44,7 +48,7 @@ LETTERS = ["A", "B", "C", "P", "Q", "R", "M", "N"]
 NOTATIONS = ("cartesian", "complex", "complex_alg")
 
 # TEMPLATES[family][notation]: format strings over {a} {b} {c} (point names), {p1} {p2} {p3}
-# (points, rendered per notation by fmt_point) and scalar slots ({r}, {w}, {d}).
+# (points, rendered per notation by point_parts) and scalar slots ({r}, {w}, {d}).
 # render() appends " " + FINAL to every template.
 TEMPLATES = dict(
     midpoint=dict(
@@ -128,24 +132,38 @@ TEMPLATES = dict(
 )
 
 
-def cnum(x, y):
-    """x + yi written the way a math text would: 3 - 4i, 5i, -i, 7, 3 + i."""
+def point_parts(p, notation):
+    """A point as text pieces, each tagged with the coordinate it writes ("x", "y") or None.
+    cartesian: (3, -4). Otherwise x + yi written the way a math text would: 3 - 4i, 5i, -i, 7, 3 + i."""
+    x, y = p
+    if notation == "cartesian":
+        return [("(", None), (str(x), "x"), (", ", None), (str(y), "y"), (")", None)]
     if y == 0:
-        return str(x)
+        return [(str(x), "x")]
     im = "i" if abs(y) == 1 else f"{abs(y)}i"
     if x == 0:
-        return im if y > 0 else f"-{im}"
-    return f"{x} {'+' if y > 0 else '-'} {im}"
-
-
-def fmt_point(p, notation):
-    x, y = p
-    return f"({x}, {y})" if notation == "cartesian" else cnum(x, y)
+        return [(im if y > 0 else f"-{im}", "y")]
+    return [(str(x), "x"), (f" {'+' if y > 0 else '-'} ", None), (im, "y")]
 
 
 def render(family, notation, template, points, slots):
-    pts = {f"p{i + 1}": fmt_point(p, notation) for i, p in enumerate(points)}
-    return TEMPLATES[family][notation][template].format(**slots, **pts) + " " + FINAL
+    """The problem text, and the [start, end) character span of each template field's first
+    mention: slots (r, a, ...), points (p1, p2, ...) and their coordinates (p1.x, p1.y, ...)."""
+    text, spans = "", {}
+    for literal, field, _, _ in string.Formatter().parse(TEMPLATES[family][notation][template]):
+        text += literal
+        if field is None:
+            continue
+        start = len(text)
+        if field in slots:
+            text += str(slots[field])
+        else:  # p1, p2, ...
+            for piece, coord in point_parts(points[int(field[1:]) - 1], notation):
+                if coord:
+                    spans.setdefault(f"{field}.{coord}", [len(text), len(text) + len(piece)])
+                text += piece
+        spans.setdefault(field, [start, len(text)])
+    return text + " " + FINAL, spans
 
 
 def pick_names(rng, k):
@@ -280,8 +298,9 @@ def rows_for(fam, pid, problem, notations, seed):
         else:  # own RNG per row, so extra wordings never shift the cartesian stream
             rid = f"{pid}-{notation}"
             t = random.Random(f"{seed}:{pid}:{notation}").randrange(len(TEMPLATES[fam][notation]))
-        yield dict(id=rid, family=fam, notation=notation,
-                   prompt=render(fam, notation, t, points, slots), template=t, **problem)
+        prompt, spans = render(fam, notation, t, points, slots)
+        yield dict(id=rid, family=fam, notation=notation, prompt=prompt, template=t, **problem,
+                   points=points, slots=slots, spans=spans)
 
 
 def main():
@@ -306,7 +325,7 @@ def main():
             while len(items) < args.n_per_family and tries < 50 * args.n_per_family:
                 tries += 1
                 ex = FAMILIES[fam](rng)
-                key = render(fam, "cartesian", ex["template"], ex["points"], ex["slots"])
+                key = render(fam, "cartesian", ex["template"], ex["points"], ex["slots"])[0]
                 if key in seen:
                     continue
                 seen.add(key)

@@ -1,5 +1,5 @@
 """
-Causal tests on circle_inside: does the model USE its internal inside/outside representation, and in what form?
+Causal tests on circle_inside: does the model USE its internal representations, where, and in what form?
 
 Two readouts (--readout):
   think    the model solves the problem normally (thinking on, Qwen3 sampling); the answer is
@@ -11,9 +11,13 @@ Two readouts (--readout):
            state. Needs a model whose instant score tracks the truth (screen_readout.py: AUROC
            0.92 for Qwen3-8B, 0.73 for 1.7B).
 
-Experiments (--experiments; think runs steer and patch, instant any). The "tail" is the S tokens after
-the problem text; the tokens holding the numbers are never edited. Edits go into block L's output
-(= hidden_states[L]).
+Sites: named tokens of each prompt, found from the dataset's character spans (make_dataset.render):
+the last token of each stated number (p1.x, p1.y: center; r: radius; p2.x, p2.y: point), the token
+closing each point (p1, p2), the question mark (?), the last token of the problem text
+(problem_end), and the S tokens after it, the "tail" (t0 ... t{S-1}; prompt_end is one of them).
+Edits go into block L's output (= hidden_states[L]).
+
+Experiments (--experiments; think runs steer and patch, instant any):
   steer      push every tail token (and, with think, every generated token) along ONE direction
              measured at prompt_end, from the saved Phase 1 activations (training split):
                mean_gap      d = mean(outside) - mean(inside): the model's own inside->outside gap
@@ -22,7 +26,8 @@ the problem text; the tokens holding the numbers are never edited. Edits go into
              Inside problems get +alpha*d (toward outside), outside problems -alpha*d.
   patch      problem A gets problem B's (opposite answer) states at every tail token, then answers.
              (Qwen3-8B, job 8907975: no effect up to layer 19, full transfer from layer 24.)
-  locate     the same swap at ONE tail token at a time: which token carries the answer
+  locate     the same swap at ONE site at a time: which token carries the answer, layer by layer.
+             (Qwen3-8B, job 8908286: from layer 20 the tail token `{` alone carries it, 0.90 at 24.)
   steer_pos  each tail token's own gap, d_p = mean(outside) - mean(inside) at token p, measured live
              on --n_fit training problems: push every tail token along its own d_p (pos_gap) or a
              random direction per token of the same size (pos_random), and each token alone at
@@ -32,8 +37,14 @@ the problem text; the tokens holding the numbers are never edited. Edits go into
              B's, h_A + (h_B - h_A) Q Q^T, gives A B's answer (loss: cross-entropy to B's own yes/no
              probability), on training-problem pairs; scored on the test pairs. Controls: a random
              k-dim subspace, and the 1-dim subspace along each tail token's own gap d_p (gap_1d).
-             k = 1 enough: the answer is one linear feature; k > 1 needed: a subspace; no small k
-             works: not carried linearly.
+  numbers    change a stated number inside the model vs in the text. At the number's last token, push
+             the state by delta * u, u = d(state)/d(value) (least squares over the fit problems, all
+             five numbers as regressors); compare each test problem's score change with the change
+             from writing value + delta in the prompt. Slope 1 and high correlation: the internal edit
+             acts like the text edit, so the answer is still computed from that representation after
+             layer L. The text edits' geometry: correlation of their score changes with how far each
+             edit moves the problem across the circle, -d(dist - r)/d(value) * delta; it changes sign
+             with the side of the center the point is on, which no single yes/no direction can mimic.
 
 Metrics (instant)
   moved    how far A's score went toward B's: mean(s - s_A) / mean(s_B - s_A); 0 = unchanged, 1 = all
@@ -43,22 +54,25 @@ Metrics (instant)
   flipped  share whose decision (cut at the median baseline score) moved to the pushed answer
   gets_B   share whose decision becomes B's
   auroc    does the score still separate inside from outside
+  numbers: slope and corr of internal-push score changes on text-edit score changes, per number and
+           layer, against a random direction of the same size
 Metrics (think): accuracy; share answering yes; share answering at all.
 
-Self-checks (the run stops if one fails), at every layer the experiments read from the saved
-activations or edit by token: the hooked block's output equals hidden_states[L]; the live
-prompt_end activation matches the saved Phase 1 activation.
+Self-checks (the run stops if one fails): each site's token holds its character; at every layer an
+experiment edits by site, the hooked block's output equals hidden_states[L] and the live prompt_end
+activation matches the saved Phase 1 activation.
 
 Usage:
   python intervene.py --readout think   --model Qwen/Qwen3-1.7B --data data/geometry_notations.jsonl \
       --acts $WORK/acts/qwen3-1.7b_geometry_notations_prompt --out results/qwen3-1.7b_causal_think
   python intervene.py --readout instant --model Qwen/Qwen3-8B   --data data/geometry_notations.jsonl \
       --acts $WORK/acts/qwen3-8b_geometry_notations_prompt --out results/qwen3-8b_causal_instant \
-      --experiments locate steer_pos das
+      --experiments locate numbers
 """
 import argparse
 import csv
 import json
+import math
 import os
 import time
 
@@ -66,10 +80,13 @@ import numpy as np
 from sklearn.metrics import roc_auc_score
 
 from common import answer_now_prompt, char_to_token, chat_prompt, is_correct, load_jsonl, load_model, yes_no_ids
+from make_dataset import render
 from train_probes import GRID, INK, INK2, SERIES, Probe, build_targets, group_split
 
 FAMILY = "circle_inside"  # the one family with a yes/no answer to read and flip
-EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das")
+NUMBERS = ("p1.x", "p1.y", "r", "p2.x", "p2.y")  # its stated numbers: center, radius, point
+ANCHORS = ("p1.x", "p1.y", "p1", "r", "p2.x", "p2.y", "p2", "?", "problem_end")  # sites in the problem text
+EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers")
 DEFAULTS = dict(  # per readout; layer lists left None are set from the model's depth in main()
     think=dict(experiments=["steer", "patch"], layers=[17], alphas=[1.0, 2.0], patch_layers=[8, 12, 16, 20, 24],
                n=60, batch_size=30),
@@ -81,6 +98,50 @@ def moved(s, s_a, s_b):
     """How far edited A scores (s) went from A's own (s_a) toward B's (s_b), for pairs all swapped the same way:
     0 = unchanged, 1 = all the way."""
     return float((s - s_a).mean() / (s_b - s_a).mean())
+
+
+def token_sites(tok, row, prompt):
+    """Token index of each site of `row` inside `prompt` (a chat prompt holding row["prompt"]), and the
+    prompt's length in tokens. Stops if a site's token does not hold its character."""
+    offsets = tok(prompt, return_offsets_mapping=True, add_special_tokens=False)["offset_mapping"]
+    at, text = prompt.find(row["prompt"]), row["prompt"]
+    chars = {f: b - 1 for f, (a, b) in row["spans"].items()}
+    chars["?"] = text.index("?", max(chars.values()))
+    chars["problem_end"] = len(text) - 1
+    sites = {}
+    for f, c in chars.items():
+        i = char_to_token(offsets, at + c)
+        if not offsets[i][0] <= at + c < offsets[i][1]:
+            raise SystemExit(f"CHECK FAILED: {row['id']} site {f}: token {i} does not hold character {c}")
+        sites[f] = i
+    return sites, len(offsets)
+
+
+def number(row, field):
+    """Value of a stated number: a slot (r) or a point coordinate (p1.x)."""
+    if field in row["slots"]:
+        return row["slots"][field]
+    p, c = field.split(".")
+    return row["points"][int(p[1:]) - 1]["xy".index(c)]
+
+
+def shifted_prompt(row, field, delta):
+    """row's problem text with one stated number changed by delta (make_dataset.render, so wording is unchanged)."""
+    points, slots = [list(p) for p in row["points"]], dict(row["slots"])
+    if field in slots:
+        slots[field] += delta
+    else:
+        p, c = field.split(".")
+        points[int(p[1:]) - 1]["xy".index(c)] += delta
+    return render(row["family"], row["notation"], row["template"], points, slots)[0]
+
+
+def margin_gradient(row):
+    """d(dist - r)/d(value) for each stated number of a circle_inside problem: how a change of each number
+    moves the point across the circle (negative = further inside)."""
+    (h, k), (px, py), r = row["points"][0], row["points"][1], row["slots"]["r"]
+    d = math.hypot(px - h, py - k)
+    return {"p1.x": -(px - h) / d, "p1.y": -(py - k) / d, "r": -1.0, "p2.x": (px - h) / d, "p2.y": (py - k) / d}
 
 
 def main():
@@ -102,8 +163,10 @@ def main():
     ap.add_argument("--das_steps", type=int, default=400)
     ap.add_argument("--das_batch", type=int, default=8, help="pairs per step (backprop through the upper layers)")
     ap.add_argument("--das_lr", type=float, default=1e-2)
+    ap.add_argument("--number_layers", type=int, nargs="+")
+    ap.add_argument("--number_shifts", type=int, nargs="+", default=[-2, 2], help="numbers: value changes (delta)")
     ap.add_argument("--n", type=int, help="test problems (half inside, half outside)")
-    ap.add_argument("--n_fit", type=int, default=600, help="training problems for steer_pos gaps and das pairs")
+    ap.add_argument("--n_fit", type=int, default=600, help="training problems for gaps, das pairs, number directions")
     ap.add_argument("--batch_size", type=int)
     ap.add_argument("--max_new_tokens", type=int, default=2048, help="think readout")
     # Qwen3's recommended thinking-mode sampling (as in generate_traces.py); greedy tends to loop
@@ -133,15 +196,16 @@ def main():
     by_depth = dict(  # the last block is left out where the saved state is read: it is post-norm
         layers=list(range(4, n_blocks, 4)),
         patch_layers=list(range(1, n_blocks + 1)),
-        # the second half, where Qwen3-8B's answer moves into the tail (job 8907975: layers 20-24 of 36)
-        locate_layers=list(range(half - 2, n_blocks - 3, 2)),
+        # the problem's sites early, the tail late (job 8908286: the answer reaches `{` at layers 20-24 of 36)
+        locate_layers=list(range(4, n_blocks - 3, 4)),
         steer_pos_layers=list(range(half + 2, n_blocks - 3, 4)),
-        das_layers=list(range(half + 2, n_blocks - 7, 4)))
+        das_layers=list(range(half + 2, n_blocks - 7, 4)),
+        number_layers=sorted({2, 4, 6, 8, *range(12, half + 3, 4)}))
     for k, v in by_depth.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
     layers_of = dict(steer=args.layers, locate=args.locate_layers, steer_pos=args.steer_pos_layers,
-                     das=args.das_layers)
+                     das=args.das_layers, numbers=args.number_layers)
     check_layers = sorted({L for e, ls in layers_of.items() if e in ex for L in ls})
     gap_layers = sorted({L for e in ("steer_pos", "das") if e in ex for L in layers_of[e]})
 
@@ -189,67 +253,105 @@ def main():
     dev, dt = model.device, model.dtype
     yes, no = yes_no_ids(tok)
     probs = test + fit                            # problem i: test for i < nt, fit after
-    phase1 = [chat_prompt(tok, r["prompt"], enable_thinking=True) for r in probs]
-    texts = phase1 if args.readout == "think" else [answer_now_prompt(tok, r["prompt"]) for r in probs]
-    after, extra = set(), set()                   # tokens after the problem text; tokens after prompt_end
-    for r, p, t in zip(probs, phase1, texts):
-        enc = tok(p, return_offsets_mapping=True, add_special_tokens=False)
-        ids_t = tok(t, add_special_tokens=False)["input_ids"]
-        if ids_t[:len(enc["input_ids"])] != enc["input_ids"]:
-            raise SystemExit("CHECK FAILED: the run prompt does not extend the Phase 1 prompt token-for-token")
-        problem_end = char_to_token(enc["offset_mapping"], p.find(r["prompt"]) + len(r["prompt"]) - 1)
-        after.add(len(ids_t) - 1 - problem_end)
-        extra.add(len(ids_t) - len(enc["input_ids"]))
-    if len(after) != 1 or len(extra) != 1:
-        raise SystemExit(f"CHECK FAILED: prompt tail lengths differ across problems ({after}, {extra})")
-    S, K = after.pop(), extra.pop()
-    PE = -(K + 1)                                 # prompt_end, counted from the right
-    labels = [tok.decode([t]) for t in ids_t[-S:]]
-    show = [json.dumps(x)[1:-1] for x in labels]
-    bs = args.batch_size
-    batches = [list(range(b, min(b + bs, nt))) for b in range(0, nt, bs)]
-    print(f"{args.readout} readout | {nt} test problems ({truth.mean():.0%} inside) | experiments "
-          f"{' '.join(e for e in EXPERIMENTS if e in ex)} | {S} tokens after the problem text can be edited:")
-    print("  tail tokens: " + "  ".join(f"{p}:{x}" for p, x in enumerate(show)) + f"   (prompt_end = {S + PE})")
 
-    def encode(idx):
-        enc = tok([texts[i] for i in idx], return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
+    def run_text(problem_text):
+        return (chat_prompt(tok, problem_text, enable_thinking=True) if args.readout == "think"
+                else answer_now_prompt(tok, problem_text))
+
+    texts = [run_text(r["prompt"]) for r in probs]
+    sites_of, tails, extras = [], set(), set()
+    for r, t in zip(probs, texts):
+        phase1 = chat_prompt(tok, r["prompt"], enable_thinking=True)
+        if not t.startswith(phase1):
+            raise SystemExit("CHECK FAILED: the run prompt does not extend the Phase 1 prompt")
+        sites, n_phase1 = token_sites(tok, r, phase1)
+        n = len(tok(t, add_special_tokens=False)["input_ids"])
+        sites_of.append((sites, n))
+        tails.add(n - 1 - sites["problem_end"])
+        extras.add(n - n_phase1)
+    if len(tails) != 1 or len(extras) != 1:
+        raise SystemExit(f"CHECK FAILED: prompt tail lengths differ across problems ({tails}, {extras})")
+    S, K = tails.pop(), extras.pop()
+    PE = -(K + 1)                                 # prompt_end, counted from the right
+    TAIL = [f"t{p}" for p in range(S)]
+    SITES = list(ANCHORS) + TAIL
+    SITE = {s: j for j, s in enumerate(SITES)}
+    OFF = np.array([[n - sites[s] for s in ANCHORS] + [S - p for p in range(S)] for sites, n in sites_of])  # from the end
+    ids_t = tok(texts[0], add_special_tokens=False)["input_ids"]
+    label = {s: json.dumps(tok.decode([ids_t[len(ids_t) - OFF[0, SITE[s]]]]))[1:-1] for s in SITES}
+    bs = args.batch_size
+    batches = [np.arange(b, min(b + bs, nt)) for b in range(0, nt, bs)]
+    print(f"{args.readout} readout | {nt} test problems ({truth.mean():.0%} inside) | experiments "
+          f"{' '.join(e for e in EXPERIMENTS if e in ex)}")
+    print("  sites (first problem): " + "  ".join(f"{s}:{label[s]}" for s in SITES) + f"   (prompt_end = t{S + PE})")
+
+    def encode(txts):
+        enc = tok(txts, return_tensors="pt", padding=True, add_special_tokens=False).to(dev)
         return enc, (enc["attention_mask"].cumsum(1) - 1).clamp(min=0)   # real tokens at 0..n-1, as in Phase 1
 
-    def hooked(L, fn):
-        """Forward hook on block L (hidden_states index): fn(h, prefill) edits its output in place."""
+    def gather(h, cols):
+        """(B, n, d) states at token columns cols (B, n)."""
+        return h[torch.arange(h.shape[0], device=h.device)[:, None], cols]
+
+    def scatter(h, cols, x):
+        h[torch.arange(h.shape[0], device=h.device)[:, None], cols] = x.to(h.dtype)
+
+    def hooked(L, fn, cols):
+        """Forward hook on block L (hidden_states index): fn(h, cols, prefill) edits its output in place."""
         def hook(mod, inp, out):
             h = out[0] if isinstance(out, tuple) else out
-            fn(h, h.shape[1] > 1)                 # prefill = the whole prompt; decode = 1 new token
+            fn(h, cols, h.shape[1] > 1)           # prefill = the whole prompt; decode = 1 new token
             return out
         return blocks[L - 1].register_forward_hook(hook)
 
-    def run(idx, edits=(), capture=(), hidden=False):
-        """One pass over problems idx: yes-scores (torch), captured tail states {L: (B, S, d)}, hidden_states."""
-        enc, pos = encode(idx)
+    def site_cols(idx, width, sites):
+        """Token columns (B, n_sites) of the sites in a left-padded batch `width` tokens wide."""
+        return torch.as_tensor(width - OFF[np.ix_(idx, [SITE[s] for s in sites])], device=dev)
+
+    def yes_score(logits):
+        lp = logits[:, -1].float().log_softmax(-1)
+        return lp[:, yes].logsumexp(-1) - lp[:, no].logsumexp(-1)
+
+    def run(idx, edits=(), capture=None, hidden=False):
+        """One pass over problems idx. edits: (layer, sites, fn); capture: {key: (layer, sites)}.
+        Returns yes-scores (torch), captured states {key: (B, n_sites, d)}, hidden_states."""
+        idx = np.asarray(idx)
+        enc, pos = encode([texts[i] for i in idx])
+        width = enc["input_ids"].shape[1]
         cap = {}
-        handles = [hooked(L, fn) for L, fn in edits]
-        handles += [hooked(L, lambda h, pre, L=L: cap.__setitem__(L, h[:, -S:].detach().clone())) for L in capture]
+        handles = [hooked(L, fn, site_cols(idx, width, sites)) for L, sites, fn in edits]
+        handles += [hooked(L, lambda h, c, pre, k=k: cap.__setitem__(k, gather(h, c).detach().clone()),
+                           site_cols(idx, width, sites)) for k, (L, sites) in (capture or {}).items()]
         try:
             out = model(**enc, position_ids=pos, logits_to_keep=1, output_hidden_states=hidden)
         finally:
             for h in handles:
                 h.remove()
-        lp = out.logits[:, -1].float().log_softmax(-1)
-        return lp[:, yes].logsumexp(-1) - lp[:, no].logsumexp(-1), cap, (out.hidden_states if hidden else None)
+        return yes_score(out.logits), cap, (out.hidden_states if hidden else None)
 
-    def forward(idx, edits=(), capture=(), hidden=False):
+    def forward(idx, edits=(), capture=None, hidden=False):
         with torch.no_grad():
             s, cap, hs = run(idx, edits, capture, hidden)
         return s.cpu().numpy(), cap, hs
+
+    def score_texts(txts):
+        """Unedited yes-scores of any prompts."""
+        out = []
+        for k in range(0, len(txts), bs):
+            enc, pos = encode(txts[k:k + bs])
+            with torch.no_grad():
+                out.append(yes_score(model(**enc, position_ids=pos, logits_to_keep=1).logits).cpu().numpy())
+        return np.concatenate(out)
 
     stop = {tok.pad_token_id, tok.eos_token_id} | {tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")
                                                      if t in tok.get_vocab()}
 
     def solve(idx, edits=()):
         """think readout: generate; per problem (pred, correct, n_tokens, truncated)."""
-        enc, _ = encode(idx)
-        handles = [hooked(L, fn) for L, fn in edits]
+        idx = np.asarray(idx)
+        enc, _ = encode([texts[i] for i in idx])
+        width = enc["input_ids"].shape[1]
+        handles = [hooked(L, fn, site_cols(idx, width, sites)) for L, sites, fn in edits]
         torch.manual_seed(args.seed)
         try:
             with torch.no_grad():
@@ -270,7 +372,7 @@ def main():
         return res
 
     # ------------------------------------------------ self-checks
-    _, cap, hs = forward(batches[0], capture=check_layers, hidden=True)
+    _, cap, hs = forward(batches[0], capture={L: (L, TAIL) for L in check_layers}, hidden=True)
     for L in check_layers:
         if not torch.allclose(cap[L][:, PE].float(), hs[L][:, PE].float(), atol=1e-3, rtol=1e-3):
             raise SystemExit(f"CHECK FAILED: output of block {L} != hidden_states[{L}]")
@@ -283,7 +385,7 @@ def main():
 
     results = []
     summary = dict(readout=args.readout, model=args.model, notation=args.notation, n=nt, n_fit=len(fit),
-                   experiments=[e for e in EXPERIMENTS if e in ex], tail_tokens=labels, prompt_end=S + PE,
+                   experiments=[e for e in EXPERIMENTS if e in ex], sites=label, prompt_end=f"t{S + PE}",
                    alphas=args.alphas, **{f"{e}_layers": layers_of[e] for e in layers_of if e in ex})
     if "patch" in ex:
         summary["patch_layers"] = args.patch_layers
@@ -299,26 +401,28 @@ def main():
     sgn = torch.tensor(-push, dtype=dt, device=dev)   # inside: +d (toward outside); outside: -d
 
     def push_edit(v):
-        def edit(h, pre, v=v):
-            (h[:, -S:] if pre else h).add_(v)   # prefill: the tail; decode: each new token
+        """Add v (broadcast to (B, n_sites, d)) at the sites; while generating (think), to each new token."""
+        def edit(h, cols, pre):
+            if pre:
+                scatter(h, cols, gather(h, cols) + v)
+            else:
+                h.add_(v)
         return edit
 
-    def patch_edit(src, p=None):
-        """Prefill: the tail tokens (or tail token p alone) take src's states (src: (B, S, d))."""
-        sl = slice(-S, None) if p is None else slice(p - S, (p - S + 1) or None)
-
-        def edit(h, pre):
+    def patch_edit(src):
+        """The sites take src's states (B, n_sites, d)."""
+        def edit(h, cols, pre):
             if pre:
-                h[:, sl].copy_(src[:, sl])
+                scatter(h, cols, src)
         return edit
 
     def subspace_edit(src, Q):
-        """Prefill: each tail token p's component in span(Q[p]) (Q: (S, d, k), orthonormal columns) takes src's."""
-        def edit(h, pre):
+        """Each site p's component in span(Q[p]) (Q: (n_sites, d, k), orthonormal columns) takes src's."""
+        def edit(h, cols, pre):
             if pre:
-                t = h[:, -S:]
-                c = torch.einsum("bsd,sdk->bsk", (src - t).float(), Q)
-                t.add_(torch.einsum("bsk,sdk->bsd", c, Q).to(t.dtype))
+                x = gather(h, cols)
+                c = torch.einsum("bsd,sdk->bsk", (src - x).float(), Q)
+                scatter(h, cols, x + torch.einsum("bsk,sdk->bsd", c, Q).to(x.dtype))
         return edit
 
     if args.readout == "instant":
@@ -349,19 +453,18 @@ def main():
         ins, outs = np.flatnonzero(truth), np.flatnonzero(~truth)
         PAIRS = (("inside<-outside", ins, outs), ("outside<-inside", outs, ins))
 
-        def tails(idx, L):
-            """Block-L tail states of test problems idx, batch by batch."""
-            return [forward(list(idx[k:k + bs]), capture=[L])[1][L] for k in range(0, len(idx), bs)]
+        def states(idx, L, sites):
+            """Block-L states of test problems idx at the sites, batch by batch: [(B, n_sites, d)]."""
+            return [forward(idx[k:k + bs], capture={0: (L, sites)})[1][0] for k in range(0, len(idx), bs)]
 
-        def swap(L, A_, srcs, make_edit):
-            """Scores of problems A_, batch k edited with make_edit(srcs[k])."""
-            return np.concatenate([forward(list(A_[k * bs:(k + 1) * bs]), edits=[(L, make_edit(src))])[0]
+        def swap(L, sites, A_, srcs, make_edit):
+            """Scores of problems A_, batch k edited at the sites with make_edit(srcs[k])."""
+            return np.concatenate([forward(A_[k * bs:(k + 1) * bs], edits=[(L, sites, make_edit(src))])[0]
                                    for k, src in enumerate(srcs)])
 
         def swap_row(experiment, direction, L, A_, B_, s, value=0, **extra):
             row = dict(experiment=experiment, direction=direction, layer=L, value=value,
-                       moved=moved(s, base[A_], base[B_]),
-                       gets_B=float(((s > cut) == base_dec[B_]).mean()), **extra)
+                       moved=moved(s, base[A_], base[B_]), gets_B=float(((s > cut) == base_dec[B_]).mean()), **extra)
             results.append(row)
             return row
 
@@ -372,7 +475,7 @@ def main():
                     line = []
                     for alpha in args.alphas:
                         row = steer_row("steer", name, L, alpha,
-                                        run_all(lambda b: [(L, push_edit((alpha * sgn[b])[:, None, None] * u))]))
+                                        run_all(lambda b: [(L, TAIL, push_edit((alpha * sgn[b])[:, None, None] * u))]))
                         line.append(f"x{alpha:g}: moved {row['moved']:+.2f}, flipped {row['flipped']:.2f}, "
                                     f"AUROC {row['auroc']:.2f}")
                     print(f"steer L{L:<3d} {name:12s} " + " | ".join(line))
@@ -380,7 +483,7 @@ def main():
 
         if "patch" in ex:
             for tag, A_, B_ in PAIRS:
-                mv = [swap_row("patch", tag, L, A_, B_, swap(L, A_, tails(B_, L), patch_edit))["moved"]
+                mv = [swap_row("patch", tag, L, A_, B_, swap(L, TAIL, A_, states(B_, L, TAIL), patch_edit))["moved"]
                       for L in args.patch_layers]
                 print(f"patch {tag}: moved by layer " + " ".join(f"L{L}:{m:+.2f}" for L, m in zip(args.patch_layers, mv)))
             save()
@@ -388,34 +491,50 @@ def main():
         if "locate" in ex:
             for L in args.locate_layers:
                 for tag, A_, B_ in PAIRS:
-                    srcs = tails(B_, L)
-                    mv = [swap_row("locate", tag, L, A_, B_, swap(L, A_, srcs, lambda src, p=p: patch_edit(src, p)),
-                                   position=p)["moved"] for p in range(S)]
-                    print(f"locate L{L:<3d} {tag}: moved by tail token " + " ".join(f"{p}:{m:+.2f}" for p, m in enumerate(mv)))
+                    srcs = states(B_, L, SITES)
+                    mv = {s: swap_row("locate", tag, L, A_, B_,
+                                      swap(L, [s], A_, srcs, lambda src, j=j: patch_edit(src[:, j:j + 1])),
+                                      site=s)["moved"] for j, s in enumerate(SITES)}
+                    print(f"locate L{L:<3d} {tag}: moved by site " + " ".join(f"{s}:{m:+.2f}" for s, m in mv.items()))
                 save()
 
-        if gap_layers:
-            # each tail token's inside->outside gap, live, on the fit problems; das also keeps their states and scores
-            sums = {L: torch.zeros(2, S, model.config.hidden_size, dtype=torch.float32, device=dev) for L in gap_layers}
-            norms = {L: torch.zeros(S, dtype=torch.float32, device=dev) for L in gap_layers}
-            das_layers = args.das_layers if "das" in ex else []
+        # ------------------------------------------------ fit problems: one pass for everything learned from them
+        das_layers = args.das_layers if "das" in ex else []
+        num_layers = args.number_layers if "numbers" in ex else []
+        if gap_layers or num_layers:
+            d_model = model.config.hidden_size
+            fit_ix = nt + np.arange(len(fit))
+            Z = np.array([[1.0] + [number(r, f) for f in NUMBERS] for r in fit])        # intercept + the numbers
+            Zt = torch.tensor(Z, dtype=torch.float32, device=dev)
+            sums = {L: torch.zeros(2, S, d_model, device=dev) for L in gap_layers}
+            norms = {L: torch.zeros(S, device=dev) for L in gap_layers}
+            ZH = {L: torch.zeros(len(NUMBERS), Z.shape[1], d_model, device=dev) for L in num_layers}
+            num_norm = {L: torch.zeros(len(NUMBERS), device=dev) for L in num_layers}
             fit_tail, fit_s = {L: [] for L in das_layers}, []
+            capture = {("tail", L): (L, TAIL) for L in gap_layers}
+            capture.update({("num", L): (L, list(NUMBERS)) for L in num_layers})
             for k in range(0, len(fit), bs):
                 loc = np.arange(k, min(k + bs, len(fit)))
-                s, cap, _ = forward(list(nt + loc), capture=gap_layers)
+                s, cap, _ = forward(fit_ix[loc], capture=capture)
                 fit_s.append(s)
                 lab = torch.tensor(fit_truth[loc], device=dev)
                 for L in gap_layers:
-                    x = cap[L].float()
+                    x = cap[("tail", L)].float()
                     sums[L][0] += x[lab].sum(0)
                     sums[L][1] += x[~lab].sum(0)
                     norms[L] += x.norm(dim=-1).sum(0)
                     if L in fit_tail:
-                        fit_tail[L].append(cap[L])
+                        fit_tail[L].append(cap[("tail", L)])
+                for L in num_layers:   # Z^T H per number site, for least squares of its state on the numbers
+                    x = cap[("num", L)].float()
+                    ZH[L] += torch.einsum("bz,bsd->szd", Zt[torch.as_tensor(loc, device=dev)], x)
+                    num_norm[L] += x.norm(dim=-1).sum(0)
+            fit_s = np.concatenate(fit_s)
+            fit_tail = {L: torch.cat(v) for L, v in fit_tail.items()}
+
+        if gap_layers:
             n_in = int(fit_truth.sum())
             gaps = {L: sums[L][1] / (len(fit) - n_in) - sums[L][0] / n_in for L in gap_layers}   # (S, d)
-            fit_tail = {L: torch.cat(v) for L, v in fit_tail.items()}
-            fit_s = np.concatenate(fit_s)
             summary["gaps"] = {}
             for L in gap_layers:
                 size = gaps[L].norm(dim=1)
@@ -435,16 +554,12 @@ def main():
                     line = []
                     for alpha in args.alphas:
                         row = steer_row("steer_pos", name, L, alpha,
-                                        run_all(lambda b: [(L, push_edit((alpha * sgn[b])[:, None, None] * V))]))
+                                        run_all(lambda b: [(L, TAIL, push_edit((alpha * sgn[b])[:, None, None] * V))]))
                         line.append(f"x{alpha:g}: moved {row['moved']:+.2f}, flipped {row['flipped']:.2f}")
                     print(f"steer_pos L{L:<3d} {name:10s} " + " | ".join(line))
-                mv = []
-                for p in range(S):
-                    V = torch.zeros_like(D)
-                    V[p] = D[p]
-                    V = V.to(dt)
-                    mv.append(steer_row("steer_pos", "single", L, 1.0,
-                                        run_all(lambda b: [(L, push_edit(sgn[b][:, None, None] * V))]), position=p)["moved"])
+                mv = [steer_row("steer_pos", "single", L, 1.0,
+                                run_all(lambda b: [(L, [t], push_edit(sgn[b][:, None, None] * D[p].to(dt)))]),
+                                site=t)["moved"] for p, t in enumerate(TAIL)]
                 print(f"steer_pos L{L:<3d} single token x1: moved " + " ".join(f"{p}:{m:+.2f}" for p, m in enumerate(mv)))
                 save()
 
@@ -463,7 +578,7 @@ def main():
                     b = np.concatenate([rng.choice(f_out, hb), rng.choice(f_in, hb)])     # B: the opposite answer
                     bt = torch.as_tensor(b, device=dev)
                     Q = torch.linalg.qr(W).Q.expand(S, -1, -1)
-                    s = run(list(nt + a), edits=[(L, subspace_edit(fit_tail[L][bt], Q))])[0]
+                    s = run(nt + a, edits=[(L, TAIL, subspace_edit(fit_tail[L][bt], Q))])[0]
                     q = torch.sigmoid(fit_s_t[bt])
                     loss = -(q * F.logsigmoid(s) + (1 - q) * F.logsigmoid(-s)).mean()
                     opt.zero_grad()
@@ -479,10 +594,10 @@ def main():
                 return torch.linalg.qr(W.detach()).Q
 
             for L in args.das_layers:
-                srcs = {tag: tails(B_, L) for tag, A_, B_ in PAIRS}
+                srcs = {tag: states(B_, L, TAIL) for tag, A_, B_ in PAIRS}
 
                 def score(name, Q, k):
-                    return [swap_row("das", tag, L, A_, B_, swap(L, A_, srcs[tag], lambda src: subspace_edit(src, Q)),
+                    return [swap_row("das", tag, L, A_, B_, swap(L, TAIL, A_, srcs[tag], lambda src: subspace_edit(src, Q)),
                                      value=k, subspace=name)["moved"] for tag, A_, B_ in PAIRS]
 
                 U = gaps[L] / gaps[L].norm(dim=1, keepdim=True)                   # (S, d): each token's unit gap
@@ -501,6 +616,40 @@ def main():
                           + " ".join(f"{p}:{v:.2f}" for p, v in enumerate(align)))
                     np.savez(os.path.join(args.out, "das_subspaces.npz"), **subspaces)
                     save()
+
+        if "numbers" in ex:
+            ZtZ_inv = torch.tensor(np.linalg.inv(Z.T @ Z), dtype=torch.float32, device=dev)
+            grads = [margin_gradient(r) for r in test]
+            # the text edits: each number written delta larger, every test problem
+            real = {}
+            for f in NUMBERS:
+                real[f] = np.concatenate([score_texts([run_text(shifted_prompt(r, f, dl)) for r in test]) - base
+                                          for dl in args.number_shifts])
+                geo = np.concatenate([[-g[f] * dl for g in grads] for dl in args.number_shifts])
+                c = float(np.corrcoef(real[f], geo)[0, 1])
+                summary.setdefault("number_text_edits", {})[f] = dict(mean_abs_change=float(np.abs(real[f]).mean()),
+                                                                     corr_with_geometry=c)
+                print(f"numbers {f:5s} written {'/'.join(f'{dl:+d}' for dl in args.number_shifts)} in the text: mean |score "
+                      f"change| {np.abs(real[f]).mean():.2f}; correlation with the geometric prediction {c:+.2f}")
+            for L in args.number_layers:
+                coef = torch.einsum("zy,syd->szd", ZtZ_inv, ZH[L])   # least squares, per number site: (sites, Z cols, d)
+                line = []
+                for j, f in enumerate(NUMBERS):
+                    u = coef[j, j + 1]                                 # this site's state per unit of its own number
+                    g = torch.tensor(rng.normal(size=u.shape[0]), dtype=torch.float32, device=dev)
+                    out = {}
+                    for name, v in (("number", u), ("random", g / g.norm() * u.norm())):
+                        dv = np.concatenate([run_all(lambda b: [(L, [f], push_edit((dl * v).to(dt)))]) - base
+                                             for dl in args.number_shifts])
+                        out[name] = (float(dv @ real[f] / (real[f] @ real[f])), float(np.corrcoef(dv, real[f])[0, 1]))
+                    pct = float(100 * u.norm() * max(map(abs, args.number_shifts)) / (num_norm[L][j] / len(fit)))
+                    results.append(dict(experiment="numbers", direction=f, layer=L, value=max(args.number_shifts),
+                                        slope=out["number"][0], corr=out["number"][1], random_slope=out["random"][0],
+                                        random_corr=out["random"][1], push_percent=pct))
+                    line.append(f"{f}: slope {out['number'][0]:+.2f} corr {out['number'][1]:+.2f} "
+                                f"(random {out['random'][0]:+.2f}/{out['random'][1]:+.2f}, push {pct:.1f}%)")
+                print(f"numbers L{L:<3d} internal edit vs text edit | " + " | ".join(line))
+                save()
 
     else:
         def think_row(experiment, direction, L, value, res, t0):
@@ -524,27 +673,27 @@ def main():
                     u = torch.tensor(vec, dtype=dt, device=dev)
                     for alpha in args.alphas:
                         t0 = time.time()
-                        res = [x for b in batches for x in solve(b, [(L, push_edit((alpha * sgn[b])[:, None, None] * u))])]
+                        res = [x for b in batches for x in solve(b, [(L, TAIL, push_edit((alpha * sgn[b])[:, None, None] * u))])]
                         think_row("steer", name, L, alpha, res, t0)
         if "patch" in ex:
-            ins, outs = [i for i in range(nt) if truth[i]], [i for i in range(nt) if not truth[i]]
+            ins, outs = np.flatnonzero(truth), np.flatnonzero(~truth)
             for L in args.patch_layers:
                 t0 = time.time()
                 res = []
                 for k in range(0, len(ins), bs):
                     a, b = ins[k:k + bs], outs[k:k + bs]
-                    _, cap, _ = forward(b, capture=[L])
-                    res += solve(a, [(L, patch_edit(cap[L]))])
+                    src = forward(b, capture={0: (L, TAIL)})[1][0]
+                    res += solve(a, [(L, TAIL, patch_edit(src))])
                 row = think_row("patch", "inside<-outside", L, 0, res, t0)
                 row["gets_B"] = float(np.mean([p == "no" for p, _, _, _ in res]))
 
     save()
-    plot(results, args, ex, show)
+    plot(results, args, ex, SITES, label)
     print(f"wrote causal.csv, summary.json and causal.png to {args.out}")
 
 
-def plot(results, args, ex, show):
-    """One panel per experiment that ran (steer_pos: two)."""
+def plot(results, args, ex, sites, label):
+    """One panel per experiment that ran (steer_pos and numbers: two each)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -563,13 +712,15 @@ def plot(results, args, ex, show):
         ax.set_title(text, fontsize=9, color=INK, loc="left")
 
     def heatmap(ax, rs, what):
+        cols = [s for s in sites if any(r["site"] == s for r in rs)]
         layers = sorted({r["layer"] for r in rs})
-        M = np.array([[np.mean([r["moved"] for r in rs if r["layer"] == L and r["position"] == p])
-                       for p in range(len(show))] for L in layers])
+        M = np.array([[np.mean([r["moved"] for r in rs if r["layer"] == L and r["site"] == s]) for s in cols]
+                      for L in layers])
         ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
         for (i, j), v in np.ndenumerate(M):
             ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=6, color="white" if v > 0.6 else INK)
-        ax.set_xticks(range(len(show)), show, rotation=60, ha="right", fontsize=7)
+        ax.set_xticks(range(len(cols)), [label[s] if s.startswith("t") else s for s in cols],
+                      rotation=60, ha="right", fontsize=7)
         ax.set_yticks(range(len(layers)), layers)
         ax.set_ylabel("layer")
         ax.spines[:].set_visible(False)
@@ -601,7 +752,7 @@ def plot(results, args, ex, show):
                 lines(ax, "layer patched", "how far A's score moved toward B's", "swapping all tail tokens")
             panels.append(p_patch)
         if "locate" in ex:
-            panels.append(lambda ax: heatmap(ax, rows("locate"), "swapping ONE tail token (moved, both directions)"))
+            panels.append(lambda ax: heatmap(ax, rows("locate"), "swapping ONE token (moved, both directions)"))
         if "steer_pos" in ex:
             def p_steer_pos(ax):
                 for L, c in zip(args.steer_pos_layers, SERIES * 3):
@@ -632,6 +783,24 @@ def plot(results, args, ex, show):
                 lines(ax, "subspace size k (dimensions swapped)", "how far A's score moved toward B's",
                       "swapping only a k-dim subspace of the tail (DAS)")
             panels.append(p_das)
+        if "numbers" in ex:
+            style = {"p1.x": (SERIES[0], "-"), "p1.y": (SERIES[0], "--"), "r": (SERIES[1], "-"),
+                     "p2.x": (SERIES[2], "-"), "p2.y": (SERIES[2], "--")}
+            names = {"p1.x": "center x", "p1.y": "center y", "r": "radius", "p2.x": "point x", "p2.y": "point y"}
+            for key, what in (("slope", "slope"), ("corr", "correlation")):
+                def p_numbers(ax, key=key, what=what):
+                    for f, (c, ls) in style.items():
+                        r = sorted(rows("numbers", direction=f), key=lambda x: x["layer"])
+                        ax.plot([x["layer"] for x in r], [x[key] for x in r], color=c, ls=ls, lw=2, marker="o", ms=3,
+                                label=names[f])
+                    r = rows("numbers")
+                    Ls = sorted({x["layer"] for x in r})
+                    ax.plot(Ls, [np.mean([x[f"random_{key}"] for x in r if x["layer"] == L]) for L in Ls], color=INK2,
+                            ls=":", lw=1.5, label="random direction, same size")
+                    ax.axhline(1, color=INK2, lw=0.8, ls=":")
+                    lines(ax, "layer edited", f"{what}: internal edit vs text edit",
+                          f"changing a number inside the model vs in the text ({what})")
+                panels.append(p_numbers)
     else:
         if "steer" in ex:
             def p_think_steer(ax):
