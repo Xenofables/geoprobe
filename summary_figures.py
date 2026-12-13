@@ -14,6 +14,8 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
                   the geometry says? (intervene.py --experiments numbers)
   numbers_carried.png  each written number's token swapped with an opposite problem's, whole or only its value,
                   by layer: how far the answer moves (intervene.py --experiments number_swap)
+  answer_path.png the answer's route: one whole token swapped, every token and layer, beside only one quantity
+                  swapped (the radius's value; the point's distance and squared offsets) on the same rows
   steps_read.png  each step of the inside test ((px - cx)^2 ... distance - r), layer x token: how well it can be
                   read, above the numbers taken one at a time (intervene.py --experiments intermediates)
   steps_used.png  the same steps swapped with an opposite problem's at each token, beside the whole token:
@@ -226,31 +228,42 @@ GRID_LAYERS = list(range(4, 33, 4))
 SITE_LABEL = {"t4": "\\n", "t11": "{", "point": "p2.x+p2.y+p2"}
 
 
+def cell_means(rows, key):
+    """{(direction, site, layer): mean of key} over rows sharing a cell (both swap directions), and the cells that
+    rows mark unmeasured."""
+    cells = {}
+    for r in rows:
+        cells.setdefault((r["direction"], r["site"], int(r["layer"])), []).append(float(r[key]))
+    return ({k: float(np.mean(v)) for k, v in cells.items()},
+            {(r["direction"], r["site"], int(r["layer"])) for r in rows if r.get("unmeasured")})
+
+
+def draw_grid(ax, M, cols, layers, title, gaps=frozenset()):
+    """One layer x column heatmap in the swap heatmap's style: white to blue over 0-1, a one-decimal number in every
+    cell; cells (row, column) in gaps were not measured and are drawn in grey italics."""
+    from matplotlib.colors import LinearSegmentedColormap
+    ax.imshow(M, cmap=LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]]), vmin=0, vmax=1, aspect="auto")
+    for (i, j), v in np.ndenumerate(M):
+        gap = (i, j) in gaps
+        ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, style="italic" if gap else "normal",
+                color=INK2 if gap else "white" if v > 0.6 else INK)
+    ax.set_xticks(range(len(cols)), cols, rotation=60, ha="right", fontsize=8)
+    ax.set_yticks(range(len(layers)), layers)
+    ax.set_title(title, fontsize=10, color=INK)
+    ax.spines[:].set_visible(False)
+
+
 def step_grids(plt, rows, steps, sites, key, title, nrows, note=None):
     """One layer x token heatmap per step of the inside test, in the swap heatmap's style, nrows rows of them.
     Rows marked unmeasured are drawn in grey italics; note explains them under the figure."""
-    from matplotlib.colors import LinearSegmentedColormap
-    heat = LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]])
-    cells = {}                                       # rows sharing a cell (both swap directions) are averaged
-    for r in rows:
-        cells.setdefault((r["direction"], r["site"], int(r["layer"])), []).append(float(r[key]))
-    val = {k: float(np.mean(v)) for k, v in cells.items()}
-    unmeasured = {(r["direction"], r["site"], int(r["layer"])) for r in rows if r.get("unmeasured")}
+    val, unmeasured = cell_means(rows, key)
     layers = [L for L in GRID_LAYERS if any(k[2] == L for k in val)]   # the heatmap's layers this run has
     ncols = -(-len(steps) // nrows)
     fig, axes = plt.subplots(nrows, ncols, figsize=(0.34 * len(sites) * ncols + 1.0, 3.1 * nrows + 0.4),
                              squeeze=False, layout="constrained")
     for ax, (q, name) in zip(axes.flat, steps.items()):
-        M = np.array([[val[(q, s, L)] for s in sites] for L in layers])
-        ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
-        for (i, j), v in np.ndenumerate(M):
-            gap = (q, sites[j], layers[i]) in unmeasured
-            ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, style="italic" if gap else "normal",
-                    color=INK2 if gap else "white" if v > 0.6 else INK)
-        ax.set_xticks(range(len(sites)), [SITE_LABEL.get(s, s) for s in sites], rotation=60, ha="right", fontsize=8)
-        ax.set_yticks(range(len(layers)), layers)
-        ax.set_title(name, fontsize=10, color=INK)
-        ax.spines[:].set_visible(False)
+        draw_grid(ax, np.array([[val[(q, s, L)] for s in sites] for L in layers]), [SITE_LABEL.get(s, s) for s in sites],
+                  layers, name, {(i, j) for i, L in enumerate(layers) for j, s in enumerate(sites) if (q, s, L) in unmeasured})
     for ax in axes.flat[len(steps):]:
         ax.set_visible(False)
     for row in axes:
@@ -286,11 +299,11 @@ def steps_used(args, plt):
                       nrows=2)
 
 
-def numbers_carried(args, plt):
+def number_rows(args):
     """Qwen3-8B (intervene.py --experiments number_swap, job 8914897, layers 2-20): each stated number's token swapped
-    with an opposite problem's, whole or only along its value direction, by layer: how far the answer moves. Later
-    layers: the whole-token swaps of the same pairs from the locate run (job 8908991); the value-only swap was not run
-    there and is drawn as an unmeasured 0, since the whole token it is part of moves the answer by 0.00."""
+    with an opposite problem's, whole or only along its value direction. Later layers: the whole-token swaps of the
+    same pairs from the locate run (job 8908991); the value-only swap was not run there and is an unmeasured 0, since
+    the whole token it is part of moves the answer by 0.00."""
     rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_number_swap",
                                                        "causal.csv"))) if r["experiment"] == "number_swap"]
     run = {int(r["layer"]) for r in rows}
@@ -299,9 +312,52 @@ def numbers_carried(args, plt):
              if r["experiment"] == "locate" and r["site"] in NUMBER_LABEL and int(r["layer"]) not in run]
     gaps = [dict(direction="value", site=f, layer=L, moved=0.0, unmeasured=True)
             for f in NUMBER_LABEL for L in sorted({int(r["layer"]) for r in later})]
-    return step_grids(plt, rows + later + gaps, {"whole": "the whole token", "value": "only its value"},
-                      list(NUMBER_LABEL), "moved", "What each number's token carries (moved)", nrows=1,
-                      note=f"Grey italics: not run; 0 since the whole token moves 0.00 from layer {min(r['layer'] for r in gaps)}.")
+    return rows + later + gaps
+
+
+def gap_note(rows):
+    return (f"Grey italics: not run; 0 since the whole token moves 0.00 from layer "
+            f"{min(int(r['layer']) for r in rows if r.get('unmeasured'))}.")
+
+
+def numbers_carried(args, plt):
+    """Each stated number's token swapped, whole or only its value, by layer: how far the answer moves."""
+    rows = number_rows(args)
+    return step_grids(plt, rows, {"whole": "the whole token", "value": "only its value"}, list(NUMBER_LABEL), "moved",
+                      "What each number's token carries (moved)", nrows=1, note=gap_note(rows))
+
+
+def answer_path(args, plt):
+    """Qwen3-8B, instant answer, one figure for the answer's route. Left: one token's whole state swapped with an
+    opposite problem's, every token and layer (locate, job 8908991). Right, on the same rows: only one quantity swapped,
+    at the radius (its value; number_swap) and at the point's three tokens (whole beside distance and the squared
+    offsets; step_swap, job 8914327). How far the answer moves, both directions averaged."""
+    run = os.path.join(args.results, "qwen3-8b_causal_instant_locate-numbers")
+    locate = [dict(r, direction="whole") for r in csv.DictReader(open(os.path.join(run, "causal.csv")))
+              if r["experiment"] == "locate"]
+    label = json.load(open(os.path.join(run, "summary.json")))["sites"]          # the run's own token texts
+    sites = list(dict.fromkeys(r["site"] for r in locate))
+    whole, _ = cell_means(locate, "moved")
+    numbers = number_rows(args)
+    num, num_gaps = cell_means(numbers, "moved")
+    step, _ = cell_means([r for r in csv.DictReader(open(os.path.join(
+        args.results, "qwen3-8b_causal_instant_step_swap", "causal.csv"))) if r["experiment"] == "step_swap"], "moved")
+    cols = [(num, "value", "r", "radius: its value"), (step, "whole", "point", "point: whole (3 tokens)"),
+            (step, "dist", "point", "point: distance"), (step, "dx2", "point", "point: (px − cx)²"),
+            (step, "dy2", "point", "point: (py − cy)²")]
+    fig, (a, b) = plt.subplots(1, 2, figsize=(0.32 * (len(sites) + len(cols)) + 1.8, 4.2), layout="constrained",
+                               gridspec_kw={"width_ratios": [len(sites), len(cols)]})
+    draw_grid(a, np.array([[whole[("whole", s, L)] for s in sites] for L in GRID_LAYERS]),
+              [label[s] if s.startswith("t") else s for s in sites], GRID_LAYERS, "swap one whole token")
+    draw_grid(b, np.array([[src[(q, s, L)] for src, q, s, _ in cols] for L in GRID_LAYERS]), [c[3] for c in cols],
+              GRID_LAYERS, "swap only one quantity",
+              {(i, j) for i, L in enumerate(GRID_LAYERS) for j, (src, q, s, _) in enumerate(cols)
+               if src is num and (q, s, L) in num_gaps})
+    a.set_ylabel("layer")
+    fig.suptitle("How far the answer moves when part of the state is swapped with an opposite problem's (0 to 1)",
+                 fontsize=10, color=INK, x=0.01, ha="left")
+    fig.supxlabel(gap_note(numbers), fontsize=7, color=INK2, x=0.01, ha="left")
+    return fig
 
 
 def text_edits(args, plt):
@@ -338,7 +394,7 @@ def main():
     style(plt)
     os.makedirs(args.out, exist_ok=True)
     for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
-                       ("answer_tokens", answer_tokens), ("text_edits", text_edits), ("numbers_carried", numbers_carried),
+                       ("answer_tokens", answer_tokens), ("text_edits", text_edits), ("numbers_carried", numbers_carried), ("answer_path", answer_path),
                        ("steps_read", steps_read), ("steps_used", steps_used)):
         fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
