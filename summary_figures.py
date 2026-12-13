@@ -12,12 +12,12 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
                   all 12, only "{", only the end of the prompt (where the probes read)
   text_edits.png  one number rewritten +/-2 in the question: does Qwen3-8B's instant score move the way
                   the geometry says? (intervene.py --experiments numbers)
-  number_dial.png the same numbers nudged inside the model instead, by layer: does the nudge change the score
-                  the way rewriting the number does?
+  numbers_carried.png  each written number's token swapped with an opposite problem's, whole or only its value,
+                  by layer: how far the answer moves (intervene.py --experiments number_swap)
   steps_read.png  each step of the inside test ((px - cx)^2 ... distance - r), layer x token: how well it can be
                   read, above the numbers taken one at a time (intervene.py --experiments intermediates)
-  steps_used.png  the same steps pushed at each token: does the answer move the way geometry predicts?
-                  (intervene.py --experiments step_push)
+  steps_used.png  the same steps swapped with an opposite problem's at each token, beside the whole token:
+                  how much of the answer each carries (intervene.py --experiments step_swap)
 
 Usage: python summary_figures.py --results results --data data/geometry_notations.jsonl --out results/figures
 """
@@ -219,35 +219,6 @@ def screen(args, plt):
     return fig
 
 
-def number_dial(args, plt):
-    """Qwen3-8B (intervene.py --experiments numbers): nudging a number's token along its '+1' direction vs rewriting
-    the number in the question, by layer: correlation of the two score changes over the test problems."""
-    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "causal.csv")))
-            if r["experiment"] == "numbers"]
-    fig, ax = plt.subplots(figsize=(6.4, 4.0))
-    coords = [f for f in NUMBER_LABEL if f != "r"]
-    for i, f in enumerate(coords):
-        L, v = zip(*sorted((int(r["layer"]), float(r["corr"])) for r in rows if r["direction"] == f))
-        ax.plot(L, v, color="#8AA4C8", lw=1.4, marker="o", ms=2.5,
-                label="each coordinate (center and point, x and y)" if i == 0 else None)
-    L, v = zip(*sorted((int(r["layer"]), float(r["corr"])) for r in rows if r["direction"] == "r"))
-    ax.plot(L, v, color=SERIES[1], lw=2.6, marker="o", ms=3.5, label="radius")
-    layers_ = sorted({int(r["layer"]) for r in rows})
-    ax.plot(layers_, [np.mean([float(r["random_corr"]) for r in rows if int(r["layer"]) == L]) for L in layers_],
-            color=INK2, ls=":", lw=1.6, label="random direction, same size (average)")
-    ax.set_ylim(-0.1, 1.0)
-    ax.set_xticks(layers_)
-    ax.set_xlabel("layer edited")
-    ax.set_ylabel("correlation with rewriting the number\n(1 = same effect on every problem)")
-    ax.grid(axis="y", color=GRID, lw=0.8)
-    ax.set_axisbelow(True)
-    ax.legend(fontsize=7, frameon=False, loc="upper right")
-    ax.set_title("Nudging a number inside the model vs rewriting it in the question", fontsize=9, color=INK,
-                 loc="left")
-    fig.tight_layout()
-    return fig
-
-
 STEP_LABEL = {"dx2": "(px − cx)²", "dy2": "(py − cy)²", "dist2": "distance²", "dist": "distance", "margin": "distance − r"}
 # the step maps follow the swap heatmap they sit beside (intervene.py's locate panel): its layers, its site names
 # (tail tokens by their text), a one-decimal number in every cell, white to blue over 0-1
@@ -259,17 +230,21 @@ def step_grids(plt, rows, steps, sites, key, title, nrows):
     """One layer x token heatmap per step of the inside test, in the swap heatmap's style, nrows rows of them."""
     from matplotlib.colors import LinearSegmentedColormap
     heat = LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]])
-    val = {(r["direction"], r["site"], int(r["layer"])): float(r[key]) for r in rows}
+    cells = {}                                       # rows sharing a cell (both swap directions) are averaged
+    for r in rows:
+        cells.setdefault((r["direction"], r["site"], int(r["layer"])), []).append(float(r[key]))
+    val = {k: float(np.mean(v)) for k, v in cells.items()}
+    layers = [L for L in GRID_LAYERS if any(k[2] == L for k in val)]   # the heatmap's layers this run has
     ncols = -(-len(steps) // nrows)
     fig, axes = plt.subplots(nrows, ncols, figsize=(0.34 * len(sites) * ncols + 1.0, 3.1 * nrows + 0.4),
                              squeeze=False, layout="constrained")
     for ax, (q, name) in zip(axes.flat, steps.items()):
-        M = np.array([[val[(q, s, L)] for s in sites] for L in GRID_LAYERS])
+        M = np.array([[val[(q, s, L)] for s in sites] for L in layers])
         ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
         for (i, j), v in np.ndenumerate(M):
             ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, color="white" if v > 0.6 else INK)
         ax.set_xticks(range(len(sites)), [SITE_LABEL.get(s, s) for s in sites], rotation=60, ha="right", fontsize=8)
-        ax.set_yticks(range(len(GRID_LAYERS)), GRID_LAYERS)
+        ax.set_yticks(range(len(layers)), layers)
         ax.set_title(name, fontsize=10, color=INK)
         ax.spines[:].set_visible(False)
     for ax in axes.flat[len(steps):]:
@@ -291,16 +266,27 @@ def steps_read(args, plt):
 
 
 def steps_used(args, plt):
-    """Qwen3-8B (intervene.py --experiments step_push, job 8913173): pushing each step's '+1' direction at one token,
-    or at the point's three tokens together, vs the radius rewrite scaled by that push's effect on distance - r:
-    correlation over the test problems. distance and distance - r share one row: with the radius held fixed in the
-    fit their directions are the same."""
-    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_step_push", "causal.csv")))
-            if r["experiment"] == "step_push"]
-    steps = {q: STEP_LABEL[q] for q in ("dx2", "dy2", "dist2")} | {"dist": "distance (= distance − r here)"}
+    """Qwen3-8B (intervene.py --experiments step_swap, job 8914327): how far the answer moves when a token's whole
+    state, or only its component along one step's direction, is swapped with an opposite problem's (both directions
+    averaged), at each token or the point's three tokens together. distance and distance - r share one map: with the
+    radius held fixed in the fit their directions are the same."""
+    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_step_swap", "causal.csv")))
+            if r["experiment"] == "step_swap"]
+    steps = ({"whole": "the whole token"} | {q: STEP_LABEL[q] for q in ("dx2", "dy2", "dist2")}
+             | {"dist": "distance (= distance − r here)"})
     sites = list(dict.fromkeys(r["site"] for r in rows))
-    return step_grids(plt, rows, steps, sites, "corr",
-                      "Where each step is used: pushing it there vs what geometry predicts (correlation)", nrows=1)
+    return step_grids(plt, rows, steps, sites, "moved",
+                      "How much of the answer each step carries: swapping only it with an opposite problem's (moved)",
+                      nrows=2)
+
+
+def numbers_carried(args, plt):
+    """Qwen3-8B (intervene.py --experiments number_swap, job 8914897): each stated number's token swapped with an
+    opposite problem's, whole or only along its value direction, by layer: how far the answer moves."""
+    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_number_swap",
+                                                       "causal.csv"))) if r["experiment"] == "number_swap"]
+    return step_grids(plt, rows, {"whole": "the whole token", "value": "only its value"}, list(NUMBER_LABEL), "moved",
+                      "What each number's token carries (moved)", nrows=1)
 
 
 def text_edits(args, plt):
@@ -337,7 +323,7 @@ def main():
     style(plt)
     os.makedirs(args.out, exist_ok=True)
     for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
-                       ("answer_tokens", answer_tokens), ("text_edits", text_edits), ("number_dial", number_dial),
+                       ("answer_tokens", answer_tokens), ("text_edits", text_edits), ("numbers_carried", numbers_carried),
                        ("steps_read", steps_read), ("steps_used", steps_used)):
         fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
