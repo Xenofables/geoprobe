@@ -112,11 +112,13 @@ true value or to the model's wrong answer. "Closer to the wrong answer" means th
 computed a wrong value internally. "Closer to truth" means the error arises later, during
 readout or writing. This is a strong, simple result.
 
-**P5: causality (RQ5).** Implemented for `circle_inside` in `intervene.py` (`run_intervene.sbatch`):
-the model answers immediately (empty thinking block + `\boxed{`), so yes/no is read from one forward
-pass. Steering uses the probe directions with a dose sweep and an equal-length random direction;
-patching swaps prompt_end, or all tokens after the problem, between inside/outside pairs at every
-layer. Two options; activation patching is cleaner.
+**P5: causality (RQ5).** Implemented for `circle_inside` in `intervene.py` (`run_intervene.sbatch`).
+The readout must be an answer that depends on the problem: forced to answer instantly (no thinking),
+Qwen3-1.7B said "no" to 99% of problems (51% correct), so nothing could move it. The model therefore
+thinks and answers normally. Steering pushes layer 17 along the model's own inside->outside gap (mean
+outside activation minus mean inside), at the template tail and every generated token, against a
+same-length probe direction and random direction; patching swaps an outside problem's template-tail
+states into an inside problem. Background on the two methods follows; activation patching is cleaner.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
   family and template with different numbers. Run B and record its hidden state at
   (layer l, position `prompt_end`). Run A with that state replaced by B's, generate, and see

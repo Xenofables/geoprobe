@@ -18,7 +18,7 @@ regressions that take about a second each on a CPU.
 | `extract_activations.py` | Runs the model and saves hidden states (`--mode prompt` or `--mode trace`) |
 | `generate_traces.py` | Phase 2: lets the model reason (thinking mode) and saves the exact tokens |
 | `train_probes.py` | Trains per-layer probes and baselines; writes `results.csv` and plots |
-| `intervene.py`, `run_intervene.sbatch` | Causal tests on `circle_inside`: steer along probe directions, patch activations between problems, read the model's yes/no |
+| `intervene.py`, `run_intervene.sbatch` | Causal tests on `circle_inside`: the model thinks and answers while its state is pushed along its own inside/outside gap or swapped with another problem's |
 | `common.py` | Shared helpers (chat template, answer parsing) |
 | `config.sh` | Where big files go (picked per account: scratch, class-project storage, or home) and which model to use |
 | `setup_env.sh` | One-time Python environment and model download (the sbatch jobs run it themselves if the env is missing) |
