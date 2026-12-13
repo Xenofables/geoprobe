@@ -43,8 +43,9 @@ Experiments (--experiments; think runs steer and patch, instant any):
              from writing value + delta in the prompt. Slope 1 and high correlation: the internal edit
              acts like the text edit, so the answer is still computed from that representation after
              layer L. The text edits' geometry: correlation of their score changes with how far each
-             edit moves the problem across the circle, -d(dist - r)/d(value) * delta; it changes sign
-             with the side of the center the point is on, which no single yes/no direction can mimic.
+             edit moves the point into the circle (dist - r before minus after); for a coordinate it
+             changes sign with the side of the center the point is on, which no single yes/no
+             direction can mimic.
 
 Metrics (instant)
   moved    how far A's score went toward B's: mean(s - s_A) / mean(s_B - s_A); 0 = unchanged, 1 = all
@@ -125,23 +126,21 @@ def number(row, field):
     return row["points"][int(p[1:]) - 1]["xy".index(c)]
 
 
-def shifted_prompt(row, field, delta):
-    """row's problem text with one stated number changed by delta (make_dataset.render, so wording is unchanged)."""
+def shifted(row, field, delta):
+    """row's points and slots with one stated number changed by delta."""
     points, slots = [list(p) for p in row["points"]], dict(row["slots"])
     if field in slots:
         slots[field] += delta
     else:
         p, c = field.split(".")
         points[int(p[1:]) - 1]["xy".index(c)] += delta
-    return render(row["family"], row["notation"], row["template"], points, slots)[0]
+    return points, slots
 
 
-def margin_gradient(row):
-    """d(dist - r)/d(value) for each stated number of a circle_inside problem: how a change of each number
-    moves the point across the circle (negative = further inside)."""
-    (h, k), (px, py), r = row["points"][0], row["points"][1], row["slots"]["r"]
-    d = math.hypot(px - h, py - k)
-    return {"p1.x": -(px - h) / d, "p1.y": -(py - k) / d, "r": -1.0, "p2.x": (px - h) / d, "p2.y": (py - k) / d}
+def margin(points, slots):
+    """dist - r of a circle_inside problem: negative inside, positive outside."""
+    (h, k), (px, py) = points[0], points[1]
+    return math.hypot(px - h, py - k) - slots["r"]
 
 
 def main():
@@ -619,13 +618,17 @@ def main():
 
         if "numbers" in ex:
             ZtZ_inv = torch.tensor(np.linalg.inv(Z.T @ Z), dtype=torch.float32, device=dev)
-            grads = [margin_gradient(r) for r in test]
-            # the text edits: each number written delta larger, every test problem
+            # the text edits: each number written delta larger, every test problem; geometry: how far the same
+            # edit moves the point into the circle, margin before - margin after (dist - r)
             real = {}
             for f in NUMBERS:
-                real[f] = np.concatenate([score_texts([run_text(shifted_prompt(r, f, dl)) for r in test]) - base
-                                          for dl in args.number_shifts])
-                geo = np.concatenate([[-g[f] * dl for g in grads] for dl in args.number_shifts])
+                real[f], geo = [], []
+                for dl in args.number_shifts:
+                    edited = [shifted(r, f, dl) for r in test]
+                    real[f].append(score_texts([run_text(render(r["family"], r["notation"], r["template"], *e)[0])
+                                                for r, e in zip(test, edited)]) - base)
+                    geo.append([margin(r["points"], r["slots"]) - margin(*e) for r, e in zip(test, edited)])
+                real[f], geo = np.concatenate(real[f]), np.concatenate(geo)
                 c = float(np.corrcoef(real[f], geo)[0, 1])
                 summary.setdefault("number_text_edits", {})[f] = dict(mean_abs_change=float(np.abs(real[f]).mean()),
                                                                      corr_with_geometry=c)

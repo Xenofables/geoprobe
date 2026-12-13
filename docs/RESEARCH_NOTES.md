@@ -163,7 +163,8 @@ token, the tokens closing the center and the point, the `?`), to trace where the
 before it reaches `{`; `numbers` changes a stated number inside the model (push the number's token
 along d(state)/d(value)) and compares each problem's score change with writing value + 2 in the
 text. Moving the point right should push it out when it is right of the center and in when it is
-left, so the text edits' score changes should track -d(dist - r)/d(value); an internal edit that
+left, so the text edits' score changes should track how far each edit moves the point into the
+circle (dist - r before minus after); an internal edit that
 reproduces them problem by problem feeds the same distance computation, and the layer where that
 stops working is where the coordinates have been consumed.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
