@@ -43,6 +43,29 @@ def chat_prompt(tok, problem_text, enable_thinking=True):
     return problem_text + "\n"  # base models without a chat template
 
 
+def answer_now_prompt(tok, problem_text):
+    """The Phase 1 prompt followed by the template's own empty thinking block and "\\boxed{", so the
+    model's very next token is its answer (no reasoning). The Phase 1 prompt is a prefix of it, so
+    activations up to prompt_end are the ones Phase 1 saved."""
+    think = chat_prompt(tok, problem_text, enable_thinking=True)
+    full = chat_prompt(tok, problem_text, enable_thinking=False) + "\\boxed{"
+    if not full.startswith(think):
+        raise ValueError("this chat template's no-thinking prompt does not extend its thinking prompt")
+    return full
+
+
+def yes_no_ids(tok):
+    """Single-token ids for yes/Yes and no/No; the instant-answer score is
+    logsumexp(logp[yes]) - logsumexp(logp[no])."""
+    def ids(words):
+        enc = [tok.encode(w, add_special_tokens=False) for w in words]
+        return sorted({e[0] for e in enc if len(e) == 1})
+    yes, no = ids(["yes", "Yes"]), ids(["no", "No"])
+    if not yes or not no:
+        raise ValueError("no single-token yes/no in this tokenizer")
+    return yes, no
+
+
 def char_to_token(offsets, char_idx):
     """Index of the token that contains character `char_idx` (or the last token before it)."""
     best = 0
