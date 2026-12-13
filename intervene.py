@@ -46,6 +46,14 @@ Experiments (--experiments; think runs steer and patch, instant any):
              edit moves the point into the circle (dist - r before minus after); for a coordinate it
              changes sign with the side of the center the point is on, which no single yes/no
              direction can mimic.
+  distance   change the model's own distance from the point to the center. At the point's tokens
+             (x, y and its ")"), push the state by delta * u, u = d(state)/d(distance) with the five
+             stated numbers held fixed (least squares over the fit problems, the numbers as further
+             regressors). Distance + delta changes dist - r exactly as radius - delta does, so each test
+             problem's score change is compared with the one from writing the radius delta smaller.
+             Slope 1 and high correlation: the answer is computed from that internal distance.
+             Controls of the same size at each token: a random direction, and the token's d(state)/d(x)
+             (a written number, not distance).
 
 Metrics (instant)
   moved    how far A's score went toward B's: mean(s - s_A) / mean(s_B - s_A); 0 = unchanged, 1 = all
@@ -87,7 +95,8 @@ from train_probes import GRID, INK, INK2, SERIES, Probe, build_targets, group_sp
 FAMILY = "circle_inside"  # the one family with a yes/no answer to read and flip
 NUMBERS = ("p1.x", "p1.y", "r", "p2.x", "p2.y")  # its stated numbers: center, radius, point
 ANCHORS = ("p1.x", "p1.y", "p1", "r", "p2.x", "p2.y", "p2", "?", "problem_end")  # sites in the problem text
-EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers")
+DIST_SITES = ("p2.x", "p2.y", "p2")  # the point's tokens: where the answer gathers before "{" (job 8908991)
+EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers", "distance")
 DEFAULTS = dict(  # per readout; layer lists left None are set from the model's depth in main()
     think=dict(experiments=["steer", "patch"], layers=[17], alphas=[1.0, 2.0], patch_layers=[8, 12, 16, 20, 24],
                n=60, batch_size=30),
@@ -137,10 +146,15 @@ def shifted(row, field, delta):
     return points, slots
 
 
+def center_distance(points):
+    """Distance from a circle_inside problem's point to the circle's center."""
+    (h, k), (px, py) = points[0], points[1]
+    return math.hypot(px - h, py - k)
+
+
 def margin(points, slots):
     """dist - r of a circle_inside problem: negative inside, positive outside."""
-    (h, k), (px, py) = points[0], points[1]
-    return math.hypot(px - h, py - k) - slots["r"]
+    return center_distance(points) - slots["r"]
 
 
 def main():
@@ -164,6 +178,9 @@ def main():
     ap.add_argument("--das_lr", type=float, default=1e-2)
     ap.add_argument("--number_layers", type=int, nargs="+")
     ap.add_argument("--number_shifts", type=int, nargs="+", default=[-2, 2], help="numbers: value changes (delta)")
+    ap.add_argument("--distance_layers", type=int, nargs="+")
+    ap.add_argument("--distance_shifts", type=int, nargs="+", default=[-2, 2],
+                    help="distance: changes of the internal distance (delta), matched by radius - delta in the text")
     ap.add_argument("--n", type=int, help="test problems (half inside, half outside)")
     ap.add_argument("--n_fit", type=int, default=600, help="training problems for gaps, das pairs, number directions")
     ap.add_argument("--batch_size", type=int)
@@ -199,12 +216,14 @@ def main():
         locate_layers=list(range(4, n_blocks - 3, 4)),
         steer_pos_layers=list(range(half + 2, n_blocks - 3, 4)),
         das_layers=list(range(half + 2, n_blocks - 7, 4)),
-        number_layers=sorted({2, 4, 6, 8, *range(12, half + 3, 4)}))
+        number_layers=sorted({2, 4, 6, 8, *range(12, half + 3, 4)}),
+        # while the point's tokens still carry the answer, and one layer after (job 8908991: gone by layer 24 of 36)
+        distance_layers=list(range(8, half + 7, 4)))
     for k, v in by_depth.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
     layers_of = dict(steer=args.layers, locate=args.locate_layers, steer_pos=args.steer_pos_layers,
-                     das=args.das_layers, numbers=args.number_layers)
+                     das=args.das_layers, numbers=args.number_layers, distance=args.distance_layers)
     check_layers = sorted({L for e, ls in layers_of.items() if e in ex for L in ls})
     gap_layers = sorted({L for e in ("steer_pos", "das") if e in ex for L in layers_of[e]})
 
@@ -499,19 +518,24 @@ def main():
 
         # ------------------------------------------------ fit problems: one pass for everything learned from them
         das_layers = args.das_layers if "das" in ex else []
-        num_layers = args.number_layers if "numbers" in ex else []
-        if gap_layers or num_layers:
+        # least squares of a site's state on quantities of the problem: name -> (a row's columns, sites, layers)
+        regressions = {n: spec for n, spec in (
+            ("numbers", (lambda r: [number(r, f) for f in NUMBERS], list(NUMBERS), args.number_layers)),
+            ("distance", (lambda r: [r["targets"]["dist_to_center"]] + [number(r, f) for f in NUMBERS],
+                          list(DIST_SITES), args.distance_layers))) if n in ex}
+        if gap_layers or regressions:
             d_model = model.config.hidden_size
             fit_ix = nt + np.arange(len(fit))
-            Z = np.array([[1.0] + [number(r, f) for f in NUMBERS] for r in fit])        # intercept + the numbers
-            Zt = torch.tensor(Z, dtype=torch.float32, device=dev)
+            Z = {n: np.array([[1.0] + cols(r) for r in fit]) for n, (cols, _, _) in regressions.items()}  # intercept first
+            Zt = {n: torch.tensor(z, dtype=torch.float32, device=dev) for n, z in Z.items()}
             sums = {L: torch.zeros(2, S, d_model, device=dev) for L in gap_layers}
             norms = {L: torch.zeros(S, device=dev) for L in gap_layers}
-            ZH = {L: torch.zeros(len(NUMBERS), Z.shape[1], d_model, device=dev) for L in num_layers}
-            num_norm = {L: torch.zeros(len(NUMBERS), device=dev) for L in num_layers}
+            ZH = {(n, L): torch.zeros(len(sites), Z[n].shape[1], d_model, device=dev)
+                  for n, (_, sites, layers) in regressions.items() for L in layers}
+            site_norm = {key: torch.zeros(zh.shape[0], device=dev) for key, zh in ZH.items()}
             fit_tail, fit_s = {L: [] for L in das_layers}, []
             capture = {("tail", L): (L, TAIL) for L in gap_layers}
-            capture.update({("num", L): (L, list(NUMBERS)) for L in num_layers})
+            capture.update({(n, L): (L, regressions[n][1]) for n, L in ZH})
             for k in range(0, len(fit), bs):
                 loc = np.arange(k, min(k + bs, len(fit)))
                 s, cap, _ = forward(fit_ix[loc], capture=capture)
@@ -524,12 +548,17 @@ def main():
                     norms[L] += x.norm(dim=-1).sum(0)
                     if L in fit_tail:
                         fit_tail[L].append(cap[("tail", L)])
-                for L in num_layers:   # Z^T H per number site, for least squares of its state on the numbers
-                    x = cap[("num", L)].float()
-                    ZH[L] += torch.einsum("bz,bsd->szd", Zt[torch.as_tensor(loc, device=dev)], x)
-                    num_norm[L] += x.norm(dim=-1).sum(0)
+                for n, L in ZH:   # Z^T H per site, for least squares of its state on the regression's columns
+                    x = cap[(n, L)].float()
+                    ZH[(n, L)] += torch.einsum("bz,bsd->szd", Zt[n][torch.as_tensor(loc, device=dev)], x)
+                    site_norm[(n, L)] += x.norm(dim=-1).sum(0)
             fit_s = np.concatenate(fit_s)
             fit_tail = {L: torch.cat(v) for L, v in fit_tail.items()}
+
+        def slopes(n, L):
+            """Least-squares coefficients of each site's block-L state on regression n's columns: (sites, columns, d)."""
+            ZtZ_inv = torch.tensor(np.linalg.inv(Z[n].T @ Z[n]), dtype=torch.float32, device=dev)
+            return torch.einsum("zy,syd->szd", ZtZ_inv, ZH[(n, L)])
 
         if gap_layers:
             n_in = int(fit_truth.sum())
@@ -617,7 +646,6 @@ def main():
                     save()
 
         if "numbers" in ex:
-            ZtZ_inv = torch.tensor(np.linalg.inv(Z.T @ Z), dtype=torch.float32, device=dev)
             # the text edits: each number written delta larger, every test problem; geometry: how far the same
             # edit moves the point into the circle, margin before - margin after (dist - r)
             real = {}
@@ -635,7 +663,7 @@ def main():
                 print(f"numbers {f:5s} written {'/'.join(f'{dl:+d}' for dl in args.number_shifts)} in the text: mean |score "
                       f"change| {np.abs(real[f]).mean():.2f}; correlation with the geometric prediction {c:+.2f}")
             for L in args.number_layers:
-                coef = torch.einsum("zy,syd->szd", ZtZ_inv, ZH[L])   # least squares, per number site: (sites, Z cols, d)
+                coef = slopes("numbers", L)                            # (number sites, 1 + numbers, d)
                 line = []
                 for j, f in enumerate(NUMBERS):
                     u = coef[j, j + 1]                                 # this site's state per unit of its own number
@@ -645,13 +673,49 @@ def main():
                         dv = np.concatenate([run_all(lambda b: [(L, [f], push_edit((dl * v).to(dt)))]) - base
                                              for dl in args.number_shifts])
                         out[name] = (float(dv @ real[f] / (real[f] @ real[f])), float(np.corrcoef(dv, real[f])[0, 1]))
-                    pct = float(100 * u.norm() * max(map(abs, args.number_shifts)) / (num_norm[L][j] / len(fit)))
+                    pct = float(100 * u.norm() * max(map(abs, args.number_shifts)) / (site_norm[("numbers", L)][j] / len(fit)))
                     results.append(dict(experiment="numbers", direction=f, layer=L, value=max(args.number_shifts),
                                         slope=out["number"][0], corr=out["number"][1], random_slope=out["random"][0],
                                         random_corr=out["random"][1], push_percent=pct))
                     line.append(f"{f}: slope {out['number'][0]:+.2f} corr {out['number'][1]:+.2f} "
                                 f"(random {out['random'][0]:+.2f}/{out['random'][1]:+.2f}, push {pct:.1f}%)")
                 print(f"numbers L{L:<3d} internal edit vs text edit | " + " | ".join(line))
+                save()
+
+        if "distance" in ex:
+            # the same change to (distance - radius), made in the text: the radius written -delta
+            real = {dl: score_texts([run_text(render(r["family"], r["notation"], r["template"], *shifted(r, "r", -dl))[0])
+                                     for r in test]) - base for dl in args.distance_shifts}
+            real_all = np.concatenate([real[dl] for dl in args.distance_shifts])
+            summary["distance_text_edits"] = {f"radius {-dl:+d}": float(real[dl].mean()) for dl in args.distance_shifts}
+            print("distance: radius written " + ", ".join(f"{-dl:+d} in the text: mean score change {real[dl].mean():+.2f}"
+                                                         for dl in args.distance_shifts)
+                  + " (geometrically the same as distance " + "/".join(f"{dl:+d}" for dl in args.distance_shifts) + ")")
+            p2x = 2 + NUMBERS.index("p2.x")               # columns of the distance regression: 1, distance, the numbers
+            for L in args.distance_layers:
+                coef = slopes("distance", L)              # (point sites, columns, d)
+                u = coef[:, 1]                            # each site's state per unit of distance, the numbers held fixed
+                size = u.norm(dim=1, keepdim=True)
+                g = torch.tensor(rng.normal(size=tuple(u.shape)), dtype=torch.float32, device=dev)
+                arrows = {"distance": u,                  # controls of the same size at each site:
+                          "point_x": coef[:, p2x] / coef[:, p2x].norm(dim=1, keepdim=True) * size,   # a written number
+                          "random": g / g.norm(dim=1, keepdim=True) * size}
+                line = []
+                for name, V in arrows.items():
+                    dv = {dl: run_all(lambda b: [(L, list(DIST_SITES), push_edit((dl * V).to(dt)))]) - base
+                          for dl in args.distance_shifts}
+                    dv_all = np.concatenate([dv[dl] for dl in args.distance_shifts])
+                    row = dict(experiment="distance", direction=name, layer=L, value=max(args.distance_shifts),
+                               slope=float(dv_all @ real_all / (real_all @ real_all)),
+                               corr=float(np.corrcoef(dv_all, real_all)[0, 1]),
+                               **{f"mean_{dl:+d}": float(dv[dl].mean()) for dl in args.distance_shifts})
+                    results.append(row)
+                    line.append(f"{name}: slope {row['slope']:+.2f} corr {row['corr']:+.2f} mean "
+                                + "/".join(f"{dv[dl].mean():+.2f}" for dl in args.distance_shifts))
+                pct = float((100 * size.squeeze(1) * max(map(abs, args.distance_shifts))
+                             / (site_norm[("distance", L)] / len(fit))).mean())
+                print(f"distance L{L:<3d} pushed at the point's tokens vs the radius edit | " + " | ".join(line)
+                      + f" | push {pct:.1f}% of the state")
                 save()
 
     else:
@@ -804,6 +868,20 @@ def plot(results, args, ex, sites, label):
                     lines(ax, "layer edited", f"{what}: internal edit vs text edit",
                           f"changing a number inside the model vs in the text ({what})")
                 panels.append(p_numbers)
+        if "distance" in ex:
+            arrow_style = {"distance": (SERIES[1], "-", "distance to the center"),
+                           "point_x": (SERIES[2], "--", "point x (a written number)"),
+                           "random": (INK2, ":", "random direction")}
+            for key, what in (("slope", "slope"), ("corr", "correlation")):
+                def p_distance(ax, key=key, what=what):
+                    for name, (c, ls, label) in arrow_style.items():
+                        r = sorted(rows("distance", direction=name), key=lambda x: x["layer"])
+                        ax.plot([x["layer"] for x in r], [x[key] for x in r], color=c, ls=ls, lw=2, marker="o", ms=3,
+                                label=label)
+                    ax.axhline(1, color=INK2, lw=0.8, ls=":")
+                    lines(ax, "layer edited", f"{what}: internal edit vs radius edit",
+                          f"pushing distance at the point's tokens ({what})")
+                panels.append(p_distance)
     else:
         if "steer" in ex:
             def p_think_steer(ax):
