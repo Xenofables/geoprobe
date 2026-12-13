@@ -167,6 +167,22 @@ left, so the text edits' score changes should track how far each edit moves the 
 circle (dist - r before minus after); an internal edit that
 reproduces them problem by problem feeds the same distance computation, and the layer where that
 stops working is where the coordinates have been consumed.
+
+Qwen3-8B, jobs 8908991 (locate, `results/qwen3-8b_causal_instant_locate-numbers`) and 8909135
+(numbers, `results/qwen3-8b_causal_instant_numbers`):
+- *locate* (moved, both directions averaged): layers 4-12 the number tokens carry the answer
+  (radius ~0.45, each coordinate 0.04-0.19); layer 16 the center has been read (0.02-0.05),
+  radius 0.30, point x 0.28; layer 20 radius 0.05, point x 0.11, the point's `)` 0.11, `{` 0.39;
+  layer 24 on only `{` (0.90-0.96). The answer is assembled around the point, the last number
+  written, then moved to `{`.
+- *numbers*, text edits (+/-2): every number moves the score about 1-1.4 log-odds, but it tracks the
+  geometric change (dist - r before minus after) well only for the radius (corr 0.55); center x/y
+  0.10/0.15, point x/y 0.22/0.21. The instant answer leans on "bigger radius, inside" and follows
+  the point's position relative to the center only weakly.
+- *numbers*, internal edits: the radius token holds a linear size value the answer reads: slope
+  0.13 (layer 6), 0.30 (12), 0.24 (16), 0.03 (20), corr ~0.6, random ~0. No coordinate shows one
+  (slope ~0.01 at every layer). A straight push may not mimic a digit change (numbers may be coded
+  nonlinearly), so the next test patches the real x+2 state from the edited prompt instead.
 - *Interchange intervention / activation patching*: pick problems A and B from the same
   family and template with different numbers. Run B and record its hidden state at
   (layer l, position `prompt_end`). Run A with that state replaced by B's, generate, and see
