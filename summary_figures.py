@@ -131,9 +131,9 @@ def steer_vs_swap(args, plt):
     own = sorted((int(r["layer"]), float(r["moved"])) for r in pos
                  if r["experiment"] == "steer_pos" and r["direction"] == "pos_gap" and float(r["value"]) == 1.0)
     ax.plot(*zip(*own), color=SERIES[1], lw=2.4, marker="o", ms=3,
-            label="push each token along its own gap, x1")
-    for d, c, lab in (("inside_probe", SERIES[3], "push along the probe's direction, x4"),
-                      ("mean_gap", SERIES[2], "push along the end-of-prompt gap, x4")):
+            label="push each token along its own gap, ×1")
+    for d, c, lab in (("inside_probe", SERIES[6], "push along the inside probe's direction, ×4"),
+                      ("mean_gap", SERIES[2], "push along the end-of-prompt gap, ×4")):
         pts = sorted((int(r["layer"]), float(r["toward"]) / gap) for r in rows
                      if r["experiment"] == "steer" and r["direction"] == d and float(r["value"]) == 4.0)
         ax.plot(*zip(*pts), color=c, lw=1.3, marker="o", ms=2.5, label=lab)
@@ -147,7 +147,7 @@ def steer_vs_swap(args, plt):
     ax.grid(axis="y", color=GRID, lw=0.8)
     ax.set_axisbelow(True)
     ax.legend(fontsize=7, frameon=False, loc="upper left")
-    ax.set_title("Pushing works along each token's own direction, not the probe's", fontsize=9, color=INK, loc="left")
+    ax.set_title("Editing the 12 tokens after the question, one layer at a time", fontsize=9, color=INK, loc="left")
     fig.tight_layout()
     return fig
 

@@ -54,7 +54,7 @@ BASELINES = {  # number_features kind -> (line style, plot label)
     "poly2": (":", "baseline: stated numbers, degree-2")}
 COMPARE_POSITIONS = ["prompt_end", "think_50", "pre_mention", "think_end"]
 # reference categorical palette, fixed order; gray tones for reference lines and text
-SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600"]
+SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 INK, INK2, GRID = "#1f1f1f", "#6b6b6b", "#e6e6e6"
 
 
