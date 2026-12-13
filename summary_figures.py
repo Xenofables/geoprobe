@@ -283,6 +283,58 @@ def distance_push(args, plt):
     return fig
 
 
+STEP_LABEL = {"dx2": "(px − cx)²", "dy2": "(py − cy)²", "dist2": "distance²", "dist": "distance", "margin": "distance − r"}
+SITE_LABEL = {**NUMBER_LABEL, "p1": "center )", "p2": "point )", "?": "?", "problem_end": "end of question",
+              "t4": "end of prompt", "t11": "{", "point": "point, all 3"}
+
+
+def step_grids(plt, rows, steps, sites, key, title):
+    """One layer x token heatmap per step of the inside test, on one 0-1 color scale."""
+    from matplotlib.colors import LinearSegmentedColormap
+    heat = LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]])
+    layers = sorted({int(r["layer"]) for r in rows})
+    val = {(r["direction"], r["site"], int(r["layer"])): float(r[key]) for r in rows}
+    fig, axes = plt.subplots(1, len(steps), figsize=(2.3 * len(steps) + 0.8, 4.6), sharey=True, layout="constrained")
+    for ax, (q, name) in zip(axes, steps.items()):
+        M = np.array([[val[(q, s, L)] for s in sites] for L in layers])
+        im = ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
+        if len(layers) * len(sites) <= 80:                       # small grids carry their numbers
+            for (i, j), v in np.ndenumerate(M):
+                ax.text(j, i, f"{v:.2f}".lstrip("0").replace("-0", "-"), ha="center", va="center", fontsize=6,
+                        color="white" if v > 0.6 else INK)
+        ax.set_xticks(range(len(sites)), [SITE_LABEL[s] for s in sites], rotation=60, ha="right", fontsize=7)
+        ax.set_yticks(range(len(layers)), layers, fontsize=7)
+        ax.set_title(name, fontsize=10, color=INK)
+        ax.spines[:].set_visible(False)
+    axes[0].set_ylabel("layer")
+    fig.colorbar(im, ax=axes, shrink=0.7, pad=0.01)
+    fig.suptitle(title, fontsize=10, color=INK, x=0.01, ha="left")
+    return fig
+
+
+def steps_read(args, plt):
+    """Qwen3-8B (intervene.py --experiments intermediates, job 8912955): how well each step of the inside test can be
+    read at each token and layer, as test R^2 above the stated numbers taken one at a time."""
+    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_intermediates",
+                                                       "causal.csv"))) if r["experiment"] == "intermediates"]
+    sites = list(dict.fromkeys(r["site"] for r in rows))
+    return step_grids(plt, rows, STEP_LABEL, sites, "gain",
+                      "Where each step can be read: test R² above the written numbers taken one at a time")
+
+
+def steps_used(args, plt):
+    """Qwen3-8B (intervene.py --experiments step_push, job 8913173): pushing each step's '+1' direction at one token,
+    or at the point's three tokens together, vs the radius rewrite scaled by that push's effect on distance - r:
+    correlation over the test problems. distance and distance - r share one row: with the radius held fixed in the
+    fit their directions are the same."""
+    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_step_push", "causal.csv")))
+            if r["experiment"] == "step_push"]
+    steps = {q: STEP_LABEL[q] for q in ("dx2", "dy2", "dist2")} | {"dist": "distance (= distance − r here)"}
+    sites = list(dict.fromkeys(r["site"] for r in rows))
+    return step_grids(plt, rows, steps, sites, "corr",
+                      "Where each step is used: pushing it there vs what geometry predicts (correlation)")
+
+
 def text_edits(args, plt):
     edits = json.load(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "summary.json")))
     edits = edits["number_text_edits"]
@@ -318,7 +370,7 @@ def main():
     os.makedirs(args.out, exist_ok=True)
     for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
                        ("steer_vs_swap", steer_vs_swap), ("text_edits", text_edits), ("number_dial", number_dial),
-                       ("distance_push", distance_push)):
+                       ("distance_push", distance_push), ("steps_read", steps_read), ("steps_used", steps_used)):
         fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
         plt.close(fig)
