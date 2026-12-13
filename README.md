@@ -18,6 +18,7 @@ regressions that take about a second each on a CPU.
 | `extract_activations.py` | Runs the model and saves hidden states (`--mode prompt` or `--mode trace`) |
 | `generate_traces.py` | Phase 2: lets the model reason (thinking mode) and saves the exact tokens |
 | `train_probes.py` | Trains per-layer probes and baselines; writes `results.csv` and plots |
+| `summary_figures.py` | Summary figures from saved results (no GPU): probes vs number-only baselines, which model sizes can answer instantly, and whether rewritten numbers move the answer the geometric way |
 | `intervene.py`, `run_intervene.sbatch` | Causal tests on `circle_inside`: push the state along the inside/outside gap, swap it with another problem's (all of the tail, one token, or a learned subspace via distributed alignment search), or change a stated number inside the model and compare with changing it in the text, and read the answer |
 | `common.py` | Shared helpers (chat template, answer parsing) |
 | `config.sh` | Where big files go (picked per account: scratch, class-project storage, or home) and which model to use |
