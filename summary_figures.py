@@ -8,9 +8,8 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
   wording.png     Qwen3-8B circle problems, layer by layer: a probe fit and tested on each wording, and the
                   coordinates probe tested unchanged on the complex wordings
   screen.png      can each model answer at once? AUROC of its instant yes/no score (screen_readout.py)
-  steer_vs_swap.png  Qwen3-8B, the tail tokens edited layer by layer, on one 0-1 scale: their whole state
-                  swapped; pushed 4x along the probe's direction or the gap measured at prompt_end; pushed 1x
-                  along each token's own inside/outside gap; and a random push of that size
+  answer_tokens.png  Qwen3-8B, tokens after the question swapped with an opposite problem's, layer by layer:
+                  all 12, only "{", only the end of the prompt (where the probes read)
   text_edits.png  one number rewritten +/-2 in the question: does Qwen3-8B's instant score move the way
                   the geometry says? (intervene.py --experiments numbers)
   number_dial.png the same numbers nudged inside the model instead, by layer: does the nudge change the score
@@ -116,40 +115,32 @@ def layers(args, plt):
     return fig
 
 
-def steer_vs_swap(args, plt):
-    """Qwen3-8B, instant answer, the 12 tail tokens, one scale. Swapping their whole state with an opposite problem's
-    and pushing them 4x along a direction measured at prompt_end (job 8907975) vs pushing each token 1x along its own
-    inside/outside gap, measured at that token (steer_pos, job 8908286), with a random push of that same size. A push's
-    'moved' is its change toward the pushed answer over the mean inside-outside score gap, as intervene.py defines it;
-    for job 8907975 that gap, for the same 200 test problems and baseline, is in the later numbers run's summary."""
-    rows = list(csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant", "causal.csv"))))
-    pos = list(csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_locate-steer_pos-das",
-                                                "causal.csv"))))
-    gap = json.load(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "summary.json")))["score_gap"]
+def answer_tokens(args, plt):
+    """Qwen3-8B, instant answer: how far the answer moves when tokens after the question are swapped with a problem
+    that has the opposite answer, layer by layer (both directions averaged): all 12 of them (patch, job 8907975),
+    only "{" and only the end of the prompt, where the probes read (locate, job 8908991)."""
+    patch = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant", "causal.csv")))
+             if r["experiment"] == "patch"]
+    locate = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_locate-numbers",
+                                                          "causal.csv"))) if r["experiment"] == "locate"]
+
+    def by_layer(rows):
+        layers = sorted({int(r["layer"]) for r in rows})
+        return layers, [np.mean([float(r["moved"]) for r in rows if int(r["layer"]) == L]) for L in layers]
+
     fig, ax = plt.subplots(figsize=(6.4, 4.0))
-    swap = sorted({int(r["layer"]) for r in rows if r["experiment"] == "patch"})
-    ax.plot(swap, [np.mean([float(r["moved"]) for r in rows if r["experiment"] == "patch" and int(r["layer"]) == L])
-                   for L in swap], color=SERIES[0], lw=2.4, marker="o", ms=3, label="swap the whole state")
-    own = sorted((int(r["layer"]), float(r["moved"])) for r in pos
-                 if r["experiment"] == "steer_pos" and r["direction"] == "pos_gap" and float(r["value"]) == 1.0)
-    ax.plot(*zip(*own), color=SERIES[1], lw=2.4, marker="o", ms=3,
-            label="push each token along its own gap, ×1")
-    for d, c, lab in (("inside_probe", SERIES[6], "push along the inside probe's direction, ×4"),
-                      ("mean_gap", SERIES[2], "push along the end-of-prompt gap, ×4")):
-        pts = sorted((int(r["layer"]), float(r["toward"]) / gap) for r in rows
-                     if r["experiment"] == "steer" and r["direction"] == d and float(r["value"]) == 4.0)
-        ax.plot(*zip(*pts), color=c, lw=1.3, marker="o", ms=2.5, label=lab)
-    rnd = sorted((int(r["layer"]), float(r["moved"])) for r in pos
-                 if r["experiment"] == "steer_pos" and r["direction"] == "pos_random" and float(r["value"]) == 1.0)
-    ax.plot(*zip(*rnd), color=INK2, lw=1.5, ls="--", marker="o", ms=2.5,
-            label="random push, same size as orange")
-    ax.set_ylim(-0.1, 1.12)
-    ax.set_xlabel("layer edited")
+    for rows, c, lw, label in ((patch, SERIES[0], 2.4, "swap all 12 tokens after the question"),
+                               ([r for r in locate if r["site"] == "t11"], SERIES[1], 2.4, "swap only “{”"),
+                               ([r for r in locate if r["site"] == "t4"], SERIES[2], 1.6,
+                                "swap only the end of the prompt (where the probe reads)")):
+        ax.plot(*by_layer(rows), color=c, lw=lw, marker="o", ms=3, label=label)
+    ax.set_ylim(-0.1, 1.1)
+    ax.set_xlabel("layer swapped")
     ax.set_ylabel("how far the answer moved\n(0 = unchanged, 1 = all the way)")
     ax.grid(axis="y", color=GRID, lw=0.8)
     ax.set_axisbelow(True)
     ax.legend(fontsize=7, frameon=False, loc="upper left")
-    ax.set_title("Editing the 12 tokens after the question, one layer at a time", fontsize=9, color=INK, loc="left")
+    ax.set_title("Swapping tokens after the question with an opposite problem's", fontsize=9, color=INK, loc="left")
     fig.tight_layout()
     return fig
 
@@ -346,7 +337,7 @@ def main():
     style(plt)
     os.makedirs(args.out, exist_ok=True)
     for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
-                       ("steer_vs_swap", steer_vs_swap), ("text_edits", text_edits), ("number_dial", number_dial),
+                       ("answer_tokens", answer_tokens), ("text_edits", text_edits), ("number_dial", number_dial),
                        ("steps_read", steps_read), ("steps_used", steps_used)):
         fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
