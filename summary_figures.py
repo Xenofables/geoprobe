@@ -16,7 +16,8 @@ Summary figures for the write-up, drawn from saved results (no GPU, nothing re-r
   number_dial.png the same numbers nudged inside the model instead, by layer: does the nudge change the score
                   the way rewriting the number does?
   distance_push.png  the model's own distance to the center pushed at the point's tokens, by layer: does it
-                  change the score the way rewriting the radius does? (intervene.py --experiments distance)
+                  change the score the way rewriting the radius does? (job 8911085, intervene.py at 8d345aa;
+                  the same push is now step_push's dist at the "point" site)
 
 Usage: python summary_figures.py --results results --data data/geometry_notations.jsonl --out results/figures
 """
@@ -256,7 +257,7 @@ def number_dial(args, plt):
 
 
 def distance_push(args, plt):
-    """Qwen3-8B (intervene.py --experiments distance): the point's tokens pushed along d(state)/d(distance to the
+    """Qwen3-8B (job 8911085, intervene.py at 8d345aa): the point's tokens pushed along d(state)/d(distance to the
     center), the stated numbers held fixed, vs the radius rewritten by the opposite amount in the question, by layer:
     correlation of the two score changes over the test problems, with same-size controls."""
     rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_distance", "causal.csv")))

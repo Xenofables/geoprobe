@@ -46,19 +46,21 @@ Experiments (--experiments; think runs steer and patch, instant any):
              edit moves the point into the circle (dist - r before minus after); for a coordinate it
              changes sign with the side of the center the point is on, which no single yes/no
              direction can mimic.
-  distance   change the model's own distance from the point to the center. At the point's tokens
-             (x, y and its ")"), push the state by delta * u, u = d(state)/d(distance) with the five
-             stated numbers held fixed (least squares over the fit problems, the numbers as further
-             regressors). Distance + delta changes dist - r exactly as radius - delta does, so each test
-             problem's score change is compared with the one from writing the radius delta smaller.
-             Slope 1 and high correlation: the answer is computed from that internal distance.
-             Controls of the same size at each token: a random direction, and the token's d(state)/d(x)
-             (a written number, not distance).
   intermediates  where each step of the inside test can be read, nothing edited. At every problem site,
              prompt_end and "{", for each listed layer: a ridge probe (train_probes.Probe) for (px - cx)^2,
              (py - cy)^2, dist^2, dist and dist - r, fit on the fit problems and scored (R^2) on the test
              problems. gain = R^2 minus the R^2 of the stated numbers alone, each through any function of
              its own (number_features "additive"): a site that beats it holds the numbers combined.
+  step_push  where each step is used. For each step q and each push site (the point's x, y and ")",
+             "?", problem_end, prompt_end, "{", and the point's three tokens together), at each layer:
+             push the state by +/-delta * u, u = d(state)/d(q) with the five stated numbers held fixed
+             (least squares over the fit problems, the numbers as further regressors). delta is
+             --push_size units of distance on the average fit problem (2 * mean distance of them per
+             unit for the squared steps). Each push changes dist - r on each test problem by a known
+             amount (Step.dmargin); writing the radius --push_size smaller or larger measures the score
+             change for a change of +/-push_size, so scaled per problem it predicts the push's effect.
+             Slope 1 and high correlation with that prediction: the answer reads q there. Control: a
+             random direction the size of the dist arrow at each site, judged as a distance push.
 
 Metrics (instant)
   moved    how far A's score went toward B's: mean(s - s_A) / mean(s_B - s_A); 0 = unchanged, 1 = all
@@ -89,6 +91,7 @@ import json
 import math
 import os
 import time
+from typing import Callable, NamedTuple
 
 import numpy as np
 from sklearn.metrics import r2_score, roc_auc_score
@@ -100,8 +103,9 @@ from train_probes import GRID, INK, INK2, SERIES, Probe, build_targets, group_sp
 FAMILY = "circle_inside"  # the one family with a yes/no answer to read and flip
 NUMBERS = ("p1.x", "p1.y", "r", "p2.x", "p2.y")  # its stated numbers: center, radius, point
 ANCHORS = ("p1.x", "p1.y", "p1", "r", "p2.x", "p2.y", "p2", "?", "problem_end")  # sites in the problem text
-DIST_SITES = ("p2.x", "p2.y", "p2")  # the point's tokens: where the answer gathers before "{" (job 8908991)
-EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers", "distance", "intermediates")
+PUSH_SITES = ("p2.x", "p2.y", "p2", "?", "problem_end")  # where the steps can be read (job 8912955), with
+POINT = ("p2.x", "p2.y", "p2")                           # prompt_end and "{"; POINT is also pushed as one group
+EXPERIMENTS = ("steer", "patch", "locate", "steer_pos", "das", "numbers", "intermediates", "step_push")
 DEFAULTS = dict(  # per readout; layer lists left None are set from the model's depth in main()
     think=dict(experiments=["steer", "patch"], layers=[17], alphas=[1.0, 2.0], patch_layers=[8, 12, 16, 20, 24],
                n=60, batch_size=30),
@@ -162,15 +166,29 @@ def margin(points, slots):
     return center_distance(points) - slots["r"]
 
 
+def squared_dmargin(points, slots, delta):
+    """Change of dist - r when dist^2 (or one of its terms, dx^2 or dy^2) changes by delta."""
+    d = center_distance(points)
+    return math.sqrt(max(d * d + delta, 0.0)) - d
+
+
+class Step(NamedTuple):
+    """One step of the inside test: its value; how changing it by delta changes dist - r; and whether it is in
+    squared length units (then one unit of distance is 2 * distance of it)."""
+    value: Callable
+    dmargin: Callable
+    squared: bool
+
+
 # The steps of "is the point inside the circle?", in order. Each needs stated numbers combined (dx alone would not:
 # px - cx is a sum of one function of each number), so reading one beyond what any function of each number on its
 # own explains (number_features "additive") means the model computed it.
 INTERMEDIATES = {
-    "dx2": lambda points, slots: (points[1][0] - points[0][0]) ** 2,      # (px - cx)^2
-    "dy2": lambda points, slots: (points[1][1] - points[0][1]) ** 2,      # (py - cy)^2
-    "dist2": lambda points, slots: center_distance(points) ** 2,
-    "dist": lambda points, slots: center_distance(points),
-    "margin": margin,                                                     # dist - r
+    "dx2": Step(lambda points, slots: (points[1][0] - points[0][0]) ** 2, squared_dmargin, True),   # (px - cx)^2
+    "dy2": Step(lambda points, slots: (points[1][1] - points[0][1]) ** 2, squared_dmargin, True),   # (py - cy)^2
+    "dist2": Step(lambda points, slots: center_distance(points) ** 2, squared_dmargin, True),
+    "dist": Step(lambda points, slots: center_distance(points), lambda points, slots, delta: delta, False),
+    "margin": Step(margin, lambda points, slots, delta: delta, False),                                # dist - r
 }
 
 
@@ -195,10 +213,10 @@ def main():
     ap.add_argument("--das_lr", type=float, default=1e-2)
     ap.add_argument("--number_layers", type=int, nargs="+")
     ap.add_argument("--number_shifts", type=int, nargs="+", default=[-2, 2], help="numbers: value changes (delta)")
-    ap.add_argument("--distance_layers", type=int, nargs="+")
     ap.add_argument("--intermediate_layers", type=int, nargs="+")
-    ap.add_argument("--distance_shifts", type=int, nargs="+", default=[-2, 2],
-                    help="distance: changes of the internal distance (delta), matched by radius - delta in the text")
+    ap.add_argument("--push_layers", type=int, nargs="+")
+    ap.add_argument("--push_size", type=int, default=2,
+                    help="step_push: pushes of +/- this many units of distance; the radius is rewritten as much")
     ap.add_argument("--n", type=int, help="test problems (half inside, half outside)")
     ap.add_argument("--n_fit", type=int, default=600, help="training problems for gaps, das pairs, number directions")
     ap.add_argument("--batch_size", type=int)
@@ -235,15 +253,14 @@ def main():
         steer_pos_layers=list(range(half + 2, n_blocks - 3, 4)),
         das_layers=list(range(half + 2, n_blocks - 7, 4)),
         number_layers=sorted({2, 4, 6, 8, *range(12, half + 3, 4)}),
-        # while the point's tokens still carry the answer, and one layer after (job 8908991: gone by layer 24 of 36)
-        distance_layers=list(range(8, half + 7, 4)),
-        intermediate_layers=list(range(2, n_blocks, 2)))
+        intermediate_layers=list(range(2, n_blocks, 2)),
+        push_layers=list(range(4, n_blocks - 3, 4)))
     for k, v in by_depth.items():
         if getattr(args, k) is None:
             setattr(args, k, v)
     layers_of = dict(steer=args.layers, locate=args.locate_layers, steer_pos=args.steer_pos_layers,
-                     das=args.das_layers, numbers=args.number_layers, distance=args.distance_layers,
-                     intermediates=args.intermediate_layers)
+                     das=args.das_layers, numbers=args.number_layers, intermediates=args.intermediate_layers,
+                     step_push=args.push_layers)
     check_layers = sorted({L for e, ls in layers_of.items() if e in ex for L in ls})
     gap_layers = sorted({L for e in ("steer_pos", "das") if e in ex for L in layers_of[e]})
 
@@ -538,11 +555,15 @@ def main():
 
         # ------------------------------------------------ fit problems: one pass for everything learned from them
         das_layers = args.das_layers if "das" in ex else []
+        push_sites = list(PUSH_SITES) + [f"t{S + PE}", TAIL[-1]]          # and prompt_end and "{"
         # least squares of a site's state on quantities of the problem: name -> (a row's columns, sites, layers)
-        regressions = {n: spec for n, spec in (
-            ("numbers", (lambda r: [number(r, f) for f in NUMBERS], list(NUMBERS), args.number_layers)),
-            ("distance", (lambda r: [r["targets"]["dist_to_center"]] + [number(r, f) for f in NUMBERS],
-                          list(DIST_SITES), args.distance_layers))) if n in ex}
+        regressions = {}
+        if "numbers" in ex:
+            regressions["numbers"] = (lambda r: [number(r, f) for f in NUMBERS], list(NUMBERS), args.number_layers)
+        if "step_push" in ex:                                                 # each step, the numbers held fixed
+            regressions.update({q: (lambda r, st=st: [st.value(r["points"], r["slots"])]
+                                    + [number(r, f) for f in NUMBERS], push_sites, args.push_layers)
+                                for q, st in INTERMEDIATES.items()})
         if gap_layers or regressions:
             d_model = model.config.hidden_size
             fit_ix = nt + np.arange(len(fit))
@@ -555,7 +576,8 @@ def main():
             site_norm = {key: torch.zeros(zh.shape[0], device=dev) for key, zh in ZH.items()}
             fit_tail, fit_s = {L: [] for L in das_layers}, []
             capture = {("tail", L): (L, TAIL) for L in gap_layers}
-            capture.update({(n, L): (L, regressions[n][1]) for n, L in ZH})
+            capture.update({("sites", L, tuple(sites)): (L, sites) for _, sites, layers in regressions.values()
+                            for L in layers})
             for k in range(0, len(fit), bs):
                 loc = np.arange(k, min(k + bs, len(fit)))
                 s, cap, _ = forward(fit_ix[loc], capture=capture)
@@ -569,7 +591,7 @@ def main():
                     if L in fit_tail:
                         fit_tail[L].append(cap[("tail", L)])
                 for n, L in ZH:   # Z^T H per site, for least squares of its state on the regression's columns
-                    x = cap[(n, L)].float()
+                    x = cap[("sites", L, tuple(regressions[n][1]))].float()
                     ZH[(n, L)] += torch.einsum("bz,bsd->szd", Zt[n][torch.as_tensor(loc, device=dev)], x)
                     site_norm[(n, L)] += x.norm(dim=-1).sum(0)
             fit_s = np.concatenate(fit_s)
@@ -702,42 +724,6 @@ def main():
                 print(f"numbers L{L:<3d} internal edit vs text edit | " + " | ".join(line))
                 save()
 
-        if "distance" in ex:
-            # the same change to (distance - radius), made in the text: the radius written -delta
-            real = {dl: score_texts([run_text(render(r["family"], r["notation"], r["template"], *shifted(r, "r", -dl))[0])
-                                     for r in test]) - base for dl in args.distance_shifts}
-            real_all = np.concatenate([real[dl] for dl in args.distance_shifts])
-            summary["distance_text_edits"] = {f"radius {-dl:+d}": float(real[dl].mean()) for dl in args.distance_shifts}
-            print("distance: radius written " + ", ".join(f"{-dl:+d} in the text: mean score change {real[dl].mean():+.2f}"
-                                                         for dl in args.distance_shifts)
-                  + " (geometrically the same as distance " + "/".join(f"{dl:+d}" for dl in args.distance_shifts) + ")")
-            p2x = 2 + NUMBERS.index("p2.x")               # columns of the distance regression: 1, distance, the numbers
-            for L in args.distance_layers:
-                coef = slopes("distance", L)              # (point sites, columns, d)
-                u = coef[:, 1]                            # each site's state per unit of distance, the numbers held fixed
-                size = u.norm(dim=1, keepdim=True)
-                g = torch.tensor(rng.normal(size=tuple(u.shape)), dtype=torch.float32, device=dev)
-                arrows = {"distance": u,                  # controls of the same size at each site:
-                          "point_x": coef[:, p2x] / coef[:, p2x].norm(dim=1, keepdim=True) * size,   # a written number
-                          "random": g / g.norm(dim=1, keepdim=True) * size}
-                line = []
-                for name, V in arrows.items():
-                    dv = {dl: run_all(lambda b: [(L, list(DIST_SITES), push_edit((dl * V).to(dt)))]) - base
-                          for dl in args.distance_shifts}
-                    dv_all = np.concatenate([dv[dl] for dl in args.distance_shifts])
-                    row = dict(experiment="distance", direction=name, layer=L, value=max(args.distance_shifts),
-                               slope=float(dv_all @ real_all / (real_all @ real_all)),
-                               corr=float(np.corrcoef(dv_all, real_all)[0, 1]),
-                               **{f"mean_{dl:+d}": float(dv[dl].mean()) for dl in args.distance_shifts})
-                    results.append(row)
-                    line.append(f"{name}: slope {row['slope']:+.2f} corr {row['corr']:+.2f} mean "
-                                + "/".join(f"{dv[dl].mean():+.2f}" for dl in args.distance_shifts))
-                pct = float((100 * size.squeeze(1) * max(map(abs, args.distance_shifts))
-                             / (site_norm[("distance", L)] / len(fit))).mean())
-                print(f"distance L{L:<3d} pushed at the point's tokens vs the radius edit | " + " | ".join(line)
-                      + f" | push {pct:.1f}% of the state")
-                save()
-
         if "intermediates" in ex:
             sites = list(ANCHORS) + [f"t{S + PE}", TAIL[-1]]      # the problem's sites, prompt_end and "{"
             Ls = args.intermediate_layers
@@ -748,7 +734,7 @@ def main():
                     states[L].append(cap[L].float().cpu().numpy())
             states = {L: np.concatenate(v) for L, v in states.items()}                 # (problems, sites, d)
             names = list(INTERMEDIATES)
-            Yq = np.array([[f(r["points"], r["slots"]) for f in INTERMEDIATES.values()] for r in probs])
+            Yq = np.array([[st.value(r["points"], r["slots"]) for st in INTERMEDIATES.values()] for r in probs])
             kinds_q = ["reg"] * len(names)
             fit_ix, test_ix = nt + np.arange(len(fit)), np.arange(nt)
 
@@ -773,6 +759,47 @@ def main():
                             best[n] = (s, r2)
                 print(f"intermediates L{L:<3d} best token | " + " | ".join(
                     f"{n}: {label[s]} ({s}) {r2:.2f} ({r2 - base_r2['additive'][n]:+.2f})" for n, (s, r2) in best.items()))
+                save()
+
+        if "step_push" in ex:
+            k = args.push_size
+            # the radius written k smaller (sgn +1) or larger (-1): the score change for dist - r moved by +/-k
+            real = {sgn: score_texts([run_text(render(r["family"], r["notation"], r["template"],
+                                                      *shifted(r, "r", -sgn * k))[0]) for r in test]) - base
+                    for sgn in (1, -1)}
+            summary["radius_edits"] = {f"radius {-sgn * k:+d}": float(real[sgn].mean()) for sgn in (1, -1)}
+            print("step_push: radius written " + ", ".join(f"{-sgn * k:+d}: mean score change {real[sgn].mean():+.2f}"
+                                                        for sgn in (1, -1)) + f" (dist - r moved by +/-{k})")
+            mean_dist = float(np.mean([center_distance(r["points"]) for r in fit]))
+            groups = {s: [s] for s in push_sites} | {"point": list(POINT)}
+            judge = dict(INTERMEDIATES, random=INTERMEDIATES["dist"])   # a random push is judged as a distance push
+            for L in args.push_layers:
+                arrows = {q: slopes(q, L)[:, 1] for q in INTERMEDIATES}  # (push sites, d): the state per +1 of q
+                g = torch.tensor(rng.normal(size=tuple(arrows["dist"].shape)), dtype=torch.float32, device=dev)
+                arrows["random"] = g / g.norm(dim=1, keepdim=True) * arrows["dist"].norm(dim=1, keepdim=True)
+                mean_norm = site_norm[("dist", L)] / len(fit)            # mean |state| at each push site
+                best = {}
+                for q, U in arrows.items():
+                    st = judge[q]
+                    delta = k * (2 * mean_dist if st.squared else 1)     # k units of distance on the average problem
+                    # the radius edit scaled, problem by problem, by how far this push moves dist - r
+                    pred = np.concatenate([real[sgn] * np.abs([st.dmargin(r["points"], r["slots"], sgn * delta)
+                                                               for r in test]) / k for sgn in (1, -1)])
+                    for name, gs in groups.items():
+                        j = [push_sites.index(s) for s in gs]
+                        V = U[j]
+                        dv = np.concatenate([run_all(lambda b: [(L, gs, push_edit((sgn * delta * V).to(dt)))]) - base
+                                             for sgn in (1, -1)])
+                        row = dict(experiment="step_push", direction=q, site=name, layer=L, value=delta,
+                                   slope=float(dv @ pred / (pred @ pred)), corr=float(np.corrcoef(dv, pred)[0, 1]),
+                                   mean_plus=float(dv[:nt].mean()), mean_minus=float(dv[nt:].mean()),
+                                   push_percent=float((100 * delta * V.norm(dim=1) / mean_norm[j]).mean()))
+                        results.append(row)
+                        if q not in best or row["corr"] > best[q]["corr"]:
+                            best[q] = row
+                print(f"step_push L{L:<3d} best site | " + " | ".join(
+                    f"{q}: {r['site']} corr {r['corr']:+.2f} slope {r['slope']:+.2f} (push {r['push_percent']:.0f}%)"
+                    for q, r in best.items()))
                 save()
 
     else:
@@ -925,37 +952,29 @@ def plot(results, args, ex, sites, label):
                     lines(ax, "layer edited", f"{what}: internal edit vs text edit",
                           f"changing a number inside the model vs in the text ({what})")
                 panels.append(p_numbers)
-        if "distance" in ex:
-            arrow_style = {"distance": (SERIES[1], "-", "distance to the center"),
-                           "point_x": (SERIES[2], "--", "point x (a written number)"),
-                           "random": (INK2, ":", "random direction")}
-            for key, what in (("slope", "slope"), ("corr", "correlation")):
-                def p_distance(ax, key=key, what=what):
-                    for name, (c, ls, label) in arrow_style.items():
-                        r = sorted(rows("distance", direction=name), key=lambda x: x["layer"])
-                        ax.plot([x["layer"] for x in r], [x[key] for x in r], color=c, ls=ls, lw=2, marker="o", ms=3,
-                                label=label)
-                    ax.axhline(1, color=INK2, lw=0.8, ls=":")
-                    lines(ax, "layer edited", f"{what}: internal edit vs radius edit",
-                          f"pushing distance at the point's tokens ({what})")
-                panels.append(p_distance)
+        def best_layer_grid(ax, experiment, names, key, what):
+            """Rows: the steps; columns: the sites, in order; each cell its best value over layers, and that layer."""
+            rs = rows(experiment)
+            cols = [s for s in [*sites, "point"] if any(r["site"] == s for r in rs)]
+            best = {(n, s): max((r for r in rs if r["direction"] == n and r["site"] == s), key=lambda r: r[key])
+                    for n in names for s in cols}
+            M = np.array([[best[(n, s)][key] for s in cols] for n in names])
+            ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
+            for (i, j), v in np.ndenumerate(M):
+                ax.text(j, i, f"{v:.2f}\nL{best[(names[i], cols[j])]['layer']}", ha="center", va="center",
+                        fontsize=5, color="white" if v > 0.6 else INK)
+            ax.set_xticks(range(len(cols)), [label[s] if s.startswith("t") else s for s in cols],
+                          rotation=60, ha="right", fontsize=7)
+            ax.set_yticks(range(len(names)), names)
+            ax.spines[:].set_visible(False)
+            title(ax, what)
+
         if "intermediates" in ex:
-            def p_intermediates(ax):
-                rs, names = rows("intermediates"), list(INTERMEDIATES)
-                cols = [s for s in sites if any(r["site"] == s for r in rs)]
-                best = {(n, s): max((r for r in rs if r["direction"] == n and r["site"] == s), key=lambda r: r["gain"])
-                        for n in names for s in cols}
-                M = np.array([[best[(n, s)]["gain"] for s in cols] for n in names])
-                ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
-                for (i, j), v in np.ndenumerate(M):
-                    ax.text(j, i, f"{v:.2f}\nL{best[(names[i], cols[j])]['layer']}", ha="center", va="center",
-                            fontsize=5, color="white" if v > 0.6 else INK)
-                ax.set_xticks(range(len(cols)), [label[s] if s.startswith("t") else s for s in cols],
-                              rotation=60, ha="right", fontsize=7)
-                ax.set_yticks(range(len(names)), names)
-                ax.spines[:].set_visible(False)
-                title(ax, "R2 above each number on its own (best layer)")
-            panels.append(p_intermediates)
+            panels.append(lambda ax: best_layer_grid(ax, "intermediates", list(INTERMEDIATES), "gain",
+                                                     "readable: R2 above each number on its own (best layer)"))
+        if "step_push" in ex:
+            panels.append(lambda ax: best_layer_grid(ax, "step_push", [*INTERMEDIATES, "random"], "corr",
+                                                     "used: push vs the scaled radius edit, correlation (best layer)"))
     else:
         if "steer" in ex:
             def p_think_steer(ax):
