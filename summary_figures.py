@@ -1,21 +1,31 @@
 """
 Summary figures for the write-up, drawn from saved results (no GPU, nothing re-run on the model):
+  layers.png      probe R^2 for the distance between two points, layer by layer (Qwen3-1.7B and 8B), against
+                  baselines that see only the stated numbers
   baselines.png   best probe R^2 at prompt_end (Qwen3-1.7B and 8B) vs baselines that see only the stated
                   numbers: linear, each number on its own (any curve, summed), degree-2 products
+  wording.png     Qwen3-8B circle problems, layer by layer: a probe fit and tested on each wording, and the
+                  coordinates probe tested unchanged on the complex wordings
   screen.png      can each model answer at once? AUROC of its instant yes/no score (screen_readout.py)
+  steer_vs_swap.png  Qwen3-8B, the tail tokens edited layer by layer: pushed along the probe's direction, the
+                  inside/outside gap or a random direction, vs their whole state swapped, on one 0-1 scale
   text_edits.png  one number rewritten +/-2 in the question: does Qwen3-8B's instant score move the way
                   the geometry says? (intervene.py --experiments numbers)
+  number_dial.png the same numbers nudged inside the model instead, by layer: does the nudge change the score
+                  the way rewriting the number does?
 
 Usage: python summary_figures.py --results results --data data/geometry_notations.jsonl --out results/figures
 """
 import argparse
 import csv
+import functools
 import json
 import os
 
 import numpy as np
 
 from common import load_jsonl
+from make_dataset import NOTATIONS
 from train_probes import BASELINES, GRID, INK, INK2, SERIES, Probe, add_scores, build_targets, group_split, number_features
 
 TARGETS = [("distance", "dist", "distance between\ntwo points"),
@@ -24,6 +34,38 @@ TARGETS = [("distance", "dist", "distance between\ntwo points"),
 MODELS = [("qwen3-8b", "Qwen3-8B"), ("qwen3-1.7b", "Qwen3-1.7B")]
 BASE_LABEL = {"linear": "numbers, linear", "additive": "each number on its own", "poly2": "numbers, degree-2"}
 NUMBER_LABEL = {"p1.x": "center x", "p1.y": "center y", "r": "radius", "p2.x": "point x", "p2.y": "point y"}
+WORDING = {"cartesian": "coordinates", "complex": "complex plane", "complex_alg": "algebra"}
+PROMPT_END = dict(position="prompt_end", subset="all")   # every probe row these figures read
+
+
+@functools.cache
+def probe_rows(results, tag):
+    """The rows of a model's Phase 1 results.csv (train_probes.py)."""
+    return tuple(csv.DictReader(open(os.path.join(results, f"{tag}_geometry_notations_prompt", "results.csv"))))
+
+
+def curve(rows, **match):
+    """Layers and scores of the rows matching every given column, in layer order."""
+    pts = sorted((int(r["layer"]), float(r["main"])) for r in rows if all(r[k] == v for k, v in match.items()))
+    return [L for L, _ in pts], [s for _, s in pts]
+
+
+@functools.cache
+def number_baselines(data):
+    """(family, target, baseline) -> test score of the number-only baselines, on train_probes' cartesian split."""
+    rows_all = load_jsonl(data)
+    base = {}
+    for fam in {f for f, _, _ in TARGETS}:
+        rows = [r for r in rows_all if r["family"] == fam and r["notation"] == "cartesian"]
+        names, kinds, Y = build_targets(rows)
+        nums = np.array([r["prompt_numbers"] for r in rows], dtype=float)
+        tr, te = group_split([tuple(r["prompt_numbers"]) for r in rows], 0.2, 0)
+        res = []
+        for b in BASELINES:
+            F = number_features(nums, b)
+            add_scores(res, {}, b, -1, Y[te], Probe(F[tr], Y[tr], kinds).predict(F[te]), names, kinds)
+        base.update({(fam, r["target"], r["probe"]): r["main"] for r in res})
+    return base
 
 
 def style(plt):
@@ -37,27 +79,95 @@ def bar_labels(ax, bars, fmt="{:.2f}"):
                 ha="center", va="bottom", fontsize=7, color=INK)
 
 
-def baselines(args, plt):
-    rows_all = load_jsonl(args.data)
-    best = {}  # (model tag, family, target) -> best R^2 over layers at prompt_end, cartesian
-    for tag, _ in MODELS:
-        for r in csv.DictReader(open(os.path.join(args.results, f"{tag}_geometry_notations_prompt", "results.csv"))):
-            if (r["probe"] == "hidden" and r["position"] == "prompt_end" and r["notation"] == "cartesian"
-                    and r["train_notation"] == "cartesian" and r["subset"] == "all"):
-                key = (tag, r["family"], r["target"])
-                best[key] = max(best.get(key, -1.0), float(r["main"]))
-    base = {}
-    for fam in {f for f, _, _ in TARGETS}:
-        rows = [r for r in rows_all if r["family"] == fam and r["notation"] == "cartesian"]
-        names, kinds, Y = build_targets(rows)
-        nums = np.array([r["prompt_numbers"] for r in rows], dtype=float)
-        tr, te = group_split([tuple(r["prompt_numbers"]) for r in rows], 0.2, 0)   # train_probes' split
-        res = []
-        for b in BASELINES:
-            F = number_features(nums, b)
-            add_scores(res, {}, b, -1, Y[te], Probe(F[tr], Y[tr], kinds).predict(F[te]), names, kinds)
-        base.update({(fam, r["target"], r["probe"]): r["main"] for r in res})
+def own_probe(tag, results, family, target, notation="cartesian"):
+    """Layer curve of the probe fit and tested on one wording, at prompt_end."""
+    return curve(probe_rows(results, tag), probe="hidden", family=family, target=target, notation=notation,
+                 train_notation=notation, **PROMPT_END)
 
+
+def layers(args, plt):
+    base = number_baselines(args.data)
+    fig, ax = plt.subplots(figsize=(6.4, 4.0))
+    for (tag, name), c, (dx, dy) in zip(MODELS, SERIES, ((0, 0.05), (6, -0.19))):   # labels in empty space
+        L, v = own_probe(tag, args.results, "distance", "dist")
+        ax.plot(L, v, color=c, lw=2, marker="o", ms=2.5, label=f"{name}: probe on its hidden state")
+        i = int(np.argmax(v))
+        ax.annotate(f"{v[i]:.2f} at layer {L[i]}", (L[i], v[i]), xytext=(L[i] + dx, v[i] + dy), ha="center",
+                    fontsize=8, color=c, arrowprops=dict(arrowstyle="-", color=c, lw=0.8))
+    for b, ls in zip(BASELINES, ("--", "-.", ":")):
+        ax.axhline(base[("distance", "dist", b)], color=INK2, ls=ls, lw=1, label=f"baseline: {BASE_LABEL[b]}")
+    ax.set_xlabel("layer (0 = the token itself, before any block)")
+    ax.set_ylabel("test R², distance between two points")
+    ax.set_ylim(-0.08, 1.05)
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=7, frameon=False, loc="lower right")
+    ax.set_title("Readable from layer 1, sharpest in the middle layers", fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
+    return fig
+
+
+def steer_vs_swap(args, plt):
+    """Qwen3-8B, instant answer (job 8907975): pushing the tail tokens 4x along a direction measured at prompt_end vs
+    swapping their whole state with an opposite problem's, on one scale. A push's 'moved' is its change toward the
+    pushed answer over the mean inside-outside score gap, as intervene.py defines it; that gap, for the same 200 test
+    problems and baseline, is in the later numbers run's summary."""
+    rows = list(csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant", "causal.csv"))))
+    gap = json.load(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "summary.json")))["score_gap"]
+    fig, ax = plt.subplots(figsize=(6.4, 4.0))
+    swap = sorted({int(r["layer"]) for r in rows if r["experiment"] == "patch"})
+    ax.plot(swap, [np.mean([float(r["moved"]) for r in rows if r["experiment"] == "patch" and int(r["layer"]) == L])
+                   for L in swap], color=SERIES[0], lw=2.4, marker="o", ms=3, label="swap the whole state")
+    for d, c, ls, lab in (("inside_probe", SERIES[1], "-", "push along the probe's direction, x4"),
+                          ("mean_gap", SERIES[2], "-", "push along the inside/outside gap, x4"),
+                          ("random", INK2, "--", "push in a random direction, x4")):
+        pts = sorted((int(r["layer"]), float(r["toward"]) / gap) for r in rows
+                     if r["experiment"] == "steer" and r["direction"] == d and float(r["value"]) == 4.0)
+        ax.plot([L for L, _ in pts], [m for _, m in pts], color=c, lw=2, ls=ls, marker="o", ms=3, label=lab)
+    ax.set_ylim(-0.1, 1.08)
+    ax.set_xlabel("layer edited")
+    ax.set_ylabel("how far the answer moved\n(0 = unchanged, 1 = all the way)")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=7, frameon=False, loc="upper left")
+    ax.set_title("Same tokens, same layers: swapping moves the answer, pushing doesn't", fontsize=9, color=INK,
+                 loc="left")
+    fig.tight_layout()
+    return fig
+
+
+def wording(args, plt):
+    rows, base = probe_rows(args.results, "qwen3-8b"), number_baselines(args.data)
+    fig, axes = plt.subplots(1, 2, figsize=(8.6, 4.4))
+    for ax, (target, ylab, lo, note) in zip(axes, (
+            ("inside", "test AUROC, inside the circle?", 0.4, ""),
+            ("dist_to_center", "test R², distance to the center", -0.3, "dashed values below −0.3 run off the chart"))):
+        ax.text(0.98, 0.03, note, transform=ax.transAxes, ha="right", fontsize=7, color=INK2)
+        for n, c in zip(NOTATIONS, SERIES):
+            ax.plot(*own_probe("qwen3-8b", args.results, "circle_inside", target, n), color=c, lw=2,
+                    label=f"fit and tested on {WORDING[n]}")
+        for n, c in zip(NOTATIONS[1:], SERIES[1:]):
+            ax.plot(*curve(rows, probe="transfer", family="circle_inside", target=target, notation=n,
+                           train_notation="cartesian", **PROMPT_END),
+                    color=c, lw=2, ls="--", label=f"coordinates probe tested on {WORDING[n]}")
+        ax.axhline(base[("circle_inside", target, "linear")], color=INK2, ls=":", lw=1.2,
+                   label="baseline: numbers, linear")
+        ax.set_ylim(lo, 1.02)
+        ax.set_xlabel("layer")
+        ax.set_ylabel(ylab)
+        ax.grid(axis="y", color=GRID, lw=0.8)
+        ax.set_axisbelow(True)
+    handles, labels = axes[0].get_legend_handles_labels()
+    fig.legend(handles, labels, loc="lower center", ncol=3, fontsize=7, frameon=False)
+    fig.suptitle("Qwen3-8B, circle problems: each wording on its own (solid) vs the coordinates probe moved over (dashed)",
+                 fontsize=9, color=INK, x=0.01, ha="left")
+    fig.tight_layout(rect=(0, 0.13, 1, 0.95))
+    return fig
+
+
+def baselines(args, plt):
+    base = number_baselines(args.data)
+    best = {(tag, f, t): max(own_probe(tag, args.results, f, t)[1]) for tag, _ in MODELS for f, t, _ in TARGETS}
     series = [(f"{name} (probe on its activations)", [best[(tag, f, t)] for f, t, _ in TARGETS], c)
               for (tag, name), c in zip(MODELS, SERIES)]
     series += [(f"baseline: {BASE_LABEL[b]}", [base[(f, t, b)] for f, t, _ in TARGETS], c)
@@ -76,6 +186,7 @@ def baselines(args, plt):
     ax.legend(fontsize=7, frameon=False, ncol=2, loc="upper left")
     ax.set_title("Unstated distances are readable from the activations, far beyond any per-number encoding",
                  fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
     return fig
 
 
@@ -95,6 +206,36 @@ def screen(args, plt):
     ax.set_axisbelow(True)
     ax.legend(fontsize=7, frameon=False, loc="upper left")
     ax.set_title("Answering 'inside the circle?' with no thinking (200 problems)", fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
+    return fig
+
+
+def number_dial(args, plt):
+    """Qwen3-8B (intervene.py --experiments numbers): nudging a number's token along its '+1' direction vs rewriting
+    the number in the question, by layer: correlation of the two score changes over the test problems."""
+    rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_numbers", "causal.csv")))
+            if r["experiment"] == "numbers"]
+    fig, ax = plt.subplots(figsize=(6.4, 4.0))
+    coords = [f for f in NUMBER_LABEL if f != "r"]
+    for i, f in enumerate(coords):
+        L, v = zip(*sorted((int(r["layer"]), float(r["corr"])) for r in rows if r["direction"] == f))
+        ax.plot(L, v, color="#8AA4C8", lw=1.4, marker="o", ms=2.5,
+                label="each coordinate (center and point, x and y)" if i == 0 else None)
+    L, v = zip(*sorted((int(r["layer"]), float(r["corr"])) for r in rows if r["direction"] == "r"))
+    ax.plot(L, v, color=SERIES[1], lw=2.6, marker="o", ms=3.5, label="radius")
+    layers_ = sorted({int(r["layer"]) for r in rows})
+    ax.plot(layers_, [np.mean([float(r["random_corr"]) for r in rows if int(r["layer"]) == L]) for L in layers_],
+            color=INK2, ls=":", lw=1.6, label="random direction, same size (average)")
+    ax.set_ylim(-0.1, 1.0)
+    ax.set_xticks(layers_)
+    ax.set_xlabel("layer edited")
+    ax.set_ylabel("correlation with rewriting the number\n(1 = same effect on every problem)")
+    ax.grid(axis="y", color=GRID, lw=0.8)
+    ax.set_axisbelow(True)
+    ax.legend(fontsize=7, frameon=False, loc="upper right")
+    ax.set_title("Nudging a number inside the model vs rewriting it in the question", fontsize=9, color=INK,
+                 loc="left")
+    fig.tight_layout()
     return fig
 
 
@@ -116,6 +257,7 @@ def text_edits(args, plt):
     ax.set_axisbelow(True)
     ax.set_title("Qwen3-8B, one number rewritten ±2: the instant answer follows geometry\n"
                  "for the radius, barely for the coordinates", fontsize=9, color=INK, loc="left")
+    fig.tight_layout()
     return fig
 
 
@@ -130,9 +272,9 @@ def main():
     import matplotlib.pyplot as plt
     style(plt)
     os.makedirs(args.out, exist_ok=True)
-    for name, draw in (("baselines", baselines), ("screen", screen), ("text_edits", text_edits)):
-        fig = draw(args, plt)
-        fig.tight_layout()
+    for name, draw in (("layers", layers), ("baselines", baselines), ("wording", wording), ("screen", screen),
+                       ("steer_vs_swap", steer_vs_swap), ("text_edits", text_edits), ("number_dial", number_dial)):
+        fig = draw(args, plt)   # each figure lays itself out
         fig.savefig(os.path.join(args.out, f"{name}.png"), dpi=170)
         plt.close(fig)
         print(f"wrote {args.out}/{name}.png")
