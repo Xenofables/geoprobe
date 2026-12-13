@@ -226,14 +226,16 @@ GRID_LAYERS = list(range(4, 33, 4))
 SITE_LABEL = {"t4": "\\n", "t11": "{", "point": "p2.x+p2.y+p2"}
 
 
-def step_grids(plt, rows, steps, sites, key, title, nrows):
-    """One layer x token heatmap per step of the inside test, in the swap heatmap's style, nrows rows of them."""
+def step_grids(plt, rows, steps, sites, key, title, nrows, note=None):
+    """One layer x token heatmap per step of the inside test, in the swap heatmap's style, nrows rows of them.
+    Rows marked unmeasured are drawn in grey italics; note explains them under the figure."""
     from matplotlib.colors import LinearSegmentedColormap
     heat = LinearSegmentedColormap.from_list("heat", ["#ffffff", SERIES[0]])
     cells = {}                                       # rows sharing a cell (both swap directions) are averaged
     for r in rows:
         cells.setdefault((r["direction"], r["site"], int(r["layer"])), []).append(float(r[key]))
     val = {k: float(np.mean(v)) for k, v in cells.items()}
+    unmeasured = {(r["direction"], r["site"], int(r["layer"])) for r in rows if r.get("unmeasured")}
     layers = [L for L in GRID_LAYERS if any(k[2] == L for k in val)]   # the heatmap's layers this run has
     ncols = -(-len(steps) // nrows)
     fig, axes = plt.subplots(nrows, ncols, figsize=(0.34 * len(sites) * ncols + 1.0, 3.1 * nrows + 0.4),
@@ -242,7 +244,9 @@ def step_grids(plt, rows, steps, sites, key, title, nrows):
         M = np.array([[val[(q, s, L)] for s in sites] for L in layers])
         ax.imshow(M, cmap=heat, vmin=0, vmax=1, aspect="auto")
         for (i, j), v in np.ndenumerate(M):
-            ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, color="white" if v > 0.6 else INK)
+            gap = (q, sites[j], layers[i]) in unmeasured
+            ax.text(j, i, f"{v:.1f}", ha="center", va="center", fontsize=8, style="italic" if gap else "normal",
+                    color=INK2 if gap else "white" if v > 0.6 else INK)
         ax.set_xticks(range(len(sites)), [SITE_LABEL.get(s, s) for s in sites], rotation=60, ha="right", fontsize=8)
         ax.set_yticks(range(len(layers)), layers)
         ax.set_title(name, fontsize=10, color=INK)
@@ -252,6 +256,8 @@ def step_grids(plt, rows, steps, sites, key, title, nrows):
     for row in axes:
         row[0].set_ylabel("layer")
     fig.suptitle(title, fontsize=10, color=INK, x=0.01, ha="left")
+    if note:
+        fig.supxlabel(note, fontsize=7, color=INK2, x=0.01, ha="left")
     return fig
 
 
@@ -281,12 +287,21 @@ def steps_used(args, plt):
 
 
 def numbers_carried(args, plt):
-    """Qwen3-8B (intervene.py --experiments number_swap, job 8914897): each stated number's token swapped with an
-    opposite problem's, whole or only along its value direction, by layer: how far the answer moves."""
+    """Qwen3-8B (intervene.py --experiments number_swap, job 8914897, layers 2-20): each stated number's token swapped
+    with an opposite problem's, whole or only along its value direction, by layer: how far the answer moves. Later
+    layers: the whole-token swaps of the same pairs from the locate run (job 8908991); the value-only swap was not run
+    there and is drawn as an unmeasured 0, since the whole token it is part of moves the answer by 0.00."""
     rows = [r for r in csv.DictReader(open(os.path.join(args.results, "qwen3-8b_causal_instant_number_swap",
                                                        "causal.csv"))) if r["experiment"] == "number_swap"]
-    return step_grids(plt, rows, {"whole": "the whole token", "value": "only its value"}, list(NUMBER_LABEL), "moved",
-                      "What each number's token carries (moved)", nrows=1)
+    run = {int(r["layer"]) for r in rows}
+    later = [dict(r, direction="whole") for r in csv.DictReader(open(os.path.join(
+                 args.results, "qwen3-8b_causal_instant_locate-numbers", "causal.csv")))
+             if r["experiment"] == "locate" and r["site"] in NUMBER_LABEL and int(r["layer"]) not in run]
+    gaps = [dict(direction="value", site=f, layer=L, moved=0.0, unmeasured=True)
+            for f in NUMBER_LABEL for L in sorted({int(r["layer"]) for r in later})]
+    return step_grids(plt, rows + later + gaps, {"whole": "the whole token", "value": "only its value"},
+                      list(NUMBER_LABEL), "moved", "What each number's token carries (moved)", nrows=1,
+                      note=f"Grey italics: not run; 0 since the whole token moves 0.00 from layer {min(r['layer'] for r in gaps)}.")
 
 
 def text_edits(args, plt):
